@@ -81,17 +81,27 @@ fn check_case(
     let defaults: HashMap<String, Value> = (case["default_chat_template_kwargs"].as_object())
         .map(|defaults| defaults.clone().into_iter().collect())
         .unwrap_or_default();
-    let rendered = formatter.render_request(case["request"].clone(), &defaults);
+    let with_images = case["with_images"] == true;
+    let rendered = if with_images {
+        formatter.render_request_with_images(case["request"].clone(), &defaults)
+    } else {
+        formatter
+            .render_request(case["request"].clone(), &defaults)
+            .map(|(prompt, prefix)| (prompt, prefix, Vec::new()))
+    };
     if !case["error"].is_null() {
         return match rendered {
             Ok(_) => Err("SGLang rejects this request".into()),
             Err(_) => Ok(()),
         };
     }
-    let (prompt, prefix) = rendered.map_err(|error| error.to_string())?;
+    let (prompt, prefix, images) = rendered.map_err(|error| error.to_string())?;
     let text = prompt.as_str().to_owned() + &prefix;
     if text != case["prompt"] {
         return Err(format!("prompt differs: {text}"));
+    }
+    if with_images && serde_json::json!(images) != case["images"] {
+        return Err(format!("images differ: {images:?}"));
     }
     let Some(tokenizers) = tokenizers else {
         return Ok(());

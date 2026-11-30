@@ -8,7 +8,9 @@ or the error SGLang raises, plus the `config.json` fields the processor reads
 and the Jinja template a checkpoint renders with, with the special tokens its
 context carries. The tokenizer comes from SGLang's `get_tokenizer`.
 
-MiniMax cases may also supply `chat_template` for a server-side template override.
+MiniMax cases may also supply `chat_template` for a server-side template override,
+and `with_images` to render on a multimodal server, which records the image
+sources the engine collects in placeholder order.
 
 Run from rust/sglang-processor in a SGLang Python environment with the
 checkpoints cached:
@@ -69,7 +71,7 @@ class RecordingTokenizer:
 
 def serving_chat(model, path, revision, config, tokenizer, tool_call_parser):
     """The state `OpenAIServingChat.__init__` resolves for this checkpoint, without
-    a reasoning parser. Served text-only: the processor leaves media to the engine."""
+    a reasoning parser. Served text-only unless a case sets `with_images`."""
     server = object.__new__(OpenAIServingChat)
     hf_config = SimpleNamespace(
         model_type=config.get("model_type"),
@@ -79,7 +81,11 @@ def serving_chat(model, path, revision, config, tokenizer, tool_call_parser):
         tokenizer=tokenizer,
         processor=None,
         model_path=path,
-        model_config=SimpleNamespace(is_multimodal=False, hf_config=hf_config),
+        model_config=SimpleNamespace(
+            is_multimodal=False,
+            hf_config=hf_config,
+            vocab_size=len(tokenizer.tokenizer),
+        ),
     )
     server.template_manager = TemplateManager()
     server.template_manager.load_chat_template(server.tokenizer_manager, None, model)
@@ -142,6 +148,7 @@ def generate(fixture_path):
         "default_chat_template_kwargs",
         "known_gap",
         "chat_template",
+        "with_images",
     )
     fixture["cases"] = [{k: c[k] for k in inputs if k in c} for c in fixture["cases"]]
     for case in fixture["cases"]:
@@ -159,6 +166,8 @@ def generate(fixture_path):
                 detect_jinja_template_content_format(template)
             )
         server.default_chat_template_kwargs = case.get("default_chat_template_kwargs")
+        with_images = case.get("with_images", False)
+        server.tokenizer_manager.model_config.is_multimodal = with_images
         try:
             request = ChatCompletionRequest(**copy.deepcopy(case["request"]))
             # Validation also rewrites tool schemas the prompt shows.
@@ -170,12 +179,15 @@ def generate(fixture_path):
                 effort = request.chat_template_kwargs.pop("reasoning_effort", None)
                 if effort is not None:
                     request.reasoning_effort = effort
-            ids = server._process_messages(request, is_multimodal=False).prompt_ids
+            result = server._process_messages(request, is_multimodal=with_images)
+            ids = result.prompt_ids
         except AttributeError:
             raise  # The stub server lacks what this model's path reads; extend it.
         except Exception as error:
             case["error"] = f"{type(error).__name__}: {error}"
             continue
+        if with_images:
+            case["images"] = [image.url for image in result.image_data or []]
         case.update(
             # An encoding adapter tokenizes with its own library, not `encode`.
             prompt=(
