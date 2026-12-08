@@ -25,6 +25,7 @@ src/
     models/        model-specific SGLang code
     legacy/        conversation.py templates
   mm/              image bytes + prompt ids -> model inputs
+  mm_plan/         image headers + prompt ids -> expanded ids, without decoding
   parser/          engine output -> chat events
   deepseek_output.rs  DeepSeek-V4 / V4.1 output ids -> reasoning, content, tool calls
   openai/          OpenAI requests over /generate
@@ -276,6 +277,51 @@ The [audio fixture](tests/fixtures/audio_parity/qwen3-asr-0.6b.audio.json)
 records the Qwen3-ASR log-mel rounding difference and eight-clip calibration.
 The test checks every float against both limits (max absolute error `1e-4`,
 RMS `2e-6`). Token IDs, feature shape, mask, positions and offsets stay exact.
+
+## mm_plan
+
+```rust
+probe_image_size(bytes) -> Result<ImageSize, ProcessorError>
+MinimaxM31ImageSpec::plan_image(ImageSize, ImageOptions) -> Result<ImagePlan, ProcessorError>
+MinimaxM31ImageSpec::plan_request(input_ids, images: &[ImageInput]) -> Result<PlannedRequest, ProcessorError>
+content_digest(bytes) -> String
+```
+
+SGLang-only, behind the `mm-plan` feature (off by default). It expands image
+placeholders from the image headers alone: no pixels are decoded, and the
+feature does not link `dynamo-multimodal` or an image decoder. It is for a host
+that needs the expanded ids and the per-image grid before preprocessing, such
+as a router. No host uses it yet.
+
+`probe_image_size` reads the size PIL reports after SGLang's
+`media_io.py::_load_image`: the header size of a PNG, JPEG, GIF, WebP or BMP,
+with the sides swapped for EXIF orientations 5 to 8. The orientation comes from
+the EXIF block, or from `tiff:Orientation` in the XMP packet when the EXIF block
+has none, as `PIL.Image.getexif` reads it. Other formats are rejected.
+
+`MinimaxM31ImageSpec` mirrors the image path of
+`multimodal/processors/minimax_m3_vl.py` for MiniMax-M3.1: `_compute_aligned_size`
+with the default long side or the per-image `max_long_side_pixel`, then
+`expand_media_tokens`. `plan_request` returns the expanded ids, and for each
+image its resized size, grid, inclusive token offsets and the BLAKE3 digest of
+its bytes. A server-side image `max_pixels` (`--mm-process-config`) is not
+supported and is an error.
+
+**Parity.** `tests/fixtures/mm_plan_parity/minimax-m3.1-flash.json` holds
+requests that `MiniMaxM3VLProcessor.process_mm_data_async` processed on CPU,
+and a sweep of sizes through `_compute_aligned_size`, written by:
+
+```sh
+python tests/scripts/generate_mm_plan_parity.py MiniMaxAI/MiniMax-M3.1-Flash
+```
+
+The script downloads only the processor and tokenizer files.
+`tests/mm_plan_parity.rs` checks the expanded ids, offsets and grids of every
+request, that every request Python rejects is rejected, and the sweep:
+
+```sh
+cargo test -p sglang-processor --no-default-features --features mm-plan
+```
 
 ## parser
 

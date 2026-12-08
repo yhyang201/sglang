@@ -12,6 +12,8 @@ mod error;
 mod kimi_k3_format;
 #[cfg(feature = "mm")]
 mod mm;
+#[cfg(feature = "mm-plan")]
+pub mod mm_plan;
 mod model_files;
 #[cfg(feature = "openai")]
 pub mod openai;
