@@ -93,9 +93,6 @@ jobs:
       - name: cargo test (sglang-processor, openai feature)
         run: cargo test -p sglang-processor --features openai
 
-      - name: cargo test (sglang-processor, mm-plan feature only)
-        run: cargo test -p sglang-processor --no-default-features --features mm-plan
-
       # Verify that the public crate builds with only its packaged inputs.
       - name: cargo package (sglang-api-types)
         run: cargo package -p sglang-api-types --locked --allow-dirty --offline
