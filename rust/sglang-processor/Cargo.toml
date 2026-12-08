@@ -59,7 +59,3 @@ dynamo-tokenizers = { version = "4.3.1", optional = true }
 
 [dev-dependencies]
 sha2 = "0.10"
-
-[[test]]
-name = "mm_plan_parity"
-required-features = ["mm-plan"]

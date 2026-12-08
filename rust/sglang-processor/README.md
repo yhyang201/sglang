@@ -307,22 +307,6 @@ image its resized size, grid, inclusive token offsets and the BLAKE3 digest of
 its bytes. A server-side image `max_pixels` (`--mm-process-config`) is not
 supported and is an error.
 
-**Parity.** `tests/fixtures/mm_plan_parity/minimax-m3.1-flash.json` holds
-requests that `MiniMaxM3VLProcessor.process_mm_data_async` processed on CPU,
-and a sweep of sizes through `_compute_aligned_size`, written by:
-
-```sh
-python tests/scripts/generate_mm_plan_parity.py MiniMaxAI/MiniMax-M3.1-Flash
-```
-
-The script downloads only the processor and tokenizer files.
-`tests/mm_plan_parity.rs` checks the expanded ids, offsets and grids of every
-request, that every request Python rejects is rejected, and the sweep:
-
-```sh
-cargo test -p sglang-processor --no-default-features --features mm-plan
-```
-
 ## parser
 
 ```rust
