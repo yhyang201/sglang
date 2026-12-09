@@ -31,7 +31,7 @@ import msgspec.structs
 
 from sglang.srt.arg_groups.validation_hook import check_load_publish_args
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
-from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints import http_server, server_utils
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -58,6 +58,7 @@ def _stub_tokenizer_manager(
     tokenizer_manager.served_model_name = server_args.served_model_name
     tokenizer_manager.startup_time = None
     tokenizer_manager.get_internal_state = get_internal_state
+    tokenizer_manager.mm_processor = None
     return tokenizer_manager
 
 
@@ -380,6 +381,54 @@ class TestModelInfoTransportParity(CustomTestCase):
         self.assertIn("embedding", python_body)
         self.maxDiff = None
         self.assertEqual(rust_body, python_body)
+
+
+class TestModelInfoMediaPlan(CustomTestCase):
+    def _model_info(self, mm_processor):
+        server_args = ServerArgs(model_path="dummy")
+        tokenizer_manager = _stub_tokenizer_manager(server_args)
+        tokenizer_manager.model_config = SimpleNamespace(
+            context_len=2048,
+            vocab_size=1000,
+            is_multimodal=True,
+            is_image_understandable_model=True,
+            is_audio_understandable_model=False,
+            hf_config=SimpleNamespace(model_type="test", architectures=["Test"]),
+            embedding_model_spec=None,
+            get_default_sampling_params=lambda: {},
+        )
+        tokenizer_manager.is_generation = True
+        tokenizer_manager.mm_processor = mm_processor
+        prior_state = http_server.get_global_state()
+        http_server.set_global_state(
+            SimpleNamespace(tokenizer_manager=tokenizer_manager)
+        )
+        publish(server_args, role="tokenizer")
+        try:
+            return json.loads(json.dumps(asyncio.run(http_server.model_info())))
+        finally:
+            http_server._global_state = prior_state
+            reset_context()
+
+    def test_published_plan_is_reported(self):
+        plan = {"image": {"family": "qwen_vl"}, "decode_needs_media": True}
+        processor = SimpleNamespace(media_plan=lambda: plan)
+        self.assertEqual(self._model_info(processor)["media_plan"], plan)
+
+    def test_processor_without_the_hook_reports_null(self):
+        self.assertIsNone(self._model_info(SimpleNamespace())["media_plan"])
+        self.assertIsNone(self._model_info(None)["media_plan"])
+
+    def test_failing_hook_reports_null_and_warns_once(self):
+        class Failing:
+            def media_plan(self):
+                raise KeyError("image_token_id")
+
+        server_utils._MEDIA_PLAN_FAILURES.discard(Failing.__qualname__)
+        with self.assertLogs(server_utils.logger, level="WARNING") as logs:
+            self.assertIsNone(self._model_info(Failing())["media_plan"])
+            self.assertIsNone(self._model_info(Failing())["media_plan"])
+        self.assertEqual(len(logs.records), 1)
 
 
 class TestServerInfoKvEventsField(CustomTestCase):

@@ -10,6 +10,7 @@ from sglang.srt.multimodal.cache import build_processor_fingerprint
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
+from sglang.srt.multimodal.media_plan import media_loading_matches_plan
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
@@ -301,6 +302,11 @@ class TokenSpaceSGLangProcessor:
         output = dict(strategy.merge_media(media_items, item_features))
         output["input_ids"] = input_ids
         return strategy.compute_mrope_positions(output)
+
+    def media_plan(self) -> Optional[dict]:
+        if not media_loading_matches_plan(self._core):
+            return None
+        return self._core.strategy.media_plan(self._core._processor)
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""

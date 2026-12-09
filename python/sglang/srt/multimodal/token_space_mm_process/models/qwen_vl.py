@@ -190,6 +190,25 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             Modality.AUDIO: audio_kwargs,
         }
 
+    def media_plan(self, processor):
+        from sglang.srt.multimodal.media_plan import (
+            QWEN_VL_MEDIA_PLAN_MODEL_TYPES,
+            qwen_vl_media_plan,
+        )
+
+        if (
+            type(self) is not QwenTokenSpaceProcessStrategy
+            or self.model_type not in QWEN_VL_MEDIA_PLAN_MODEL_TYPES
+        ):
+            return None
+        return qwen_vl_media_plan(
+            processor=processor,
+            hf_config=self.hf_config,
+            image_token_id=self.mm_token_expansion_params["image_token_id"],
+            spatial_merge_size=self.mm_token_expansion_params["spatial_merge_size"],
+            image_config=self.image_config,
+        )
+
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
         return dict(
             processor.image_processor([image], **{**kwargs, **preprocess_kwargs})

@@ -14,6 +14,7 @@ from PIL import Image
 from torchvision.transforms import InterpolationMode
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 from sglang.srt.multimodal.media_io import ImageData, VideoData
@@ -531,6 +532,41 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         ).build(_processor)
 
     preserve_processor_input_ids = True
+
+    def media_plan(self) -> Optional[Dict[str, Any]]:
+        from sglang.srt.multimodal.processors.minimax_m31_media import (
+            MiniMaxM31ImageProcessor,
+        )
+
+        image_processor = self._processor.image_processor
+        if self.image_config or not isinstance(
+            image_processor, MiniMaxM31ImageProcessor
+        ):
+            return None
+        wrapped = self._encode_media_text(
+            self.IMAGE_START_TOKEN + self.IMAGE_TOKEN * 2 + self.IMAGE_END_TOKEN
+        )
+        if wrapped != [
+            self.IM_START_TOKEN_ID,
+            self.IM_TOKEN_ID,
+            self.IM_TOKEN_ID,
+            self.IM_END_TOKEN_ID,
+        ]:
+            return None
+        _, rope_scaling = get_rope_config(self.hf_config.text_config)
+        return {
+            "image": {
+                "family": "minimax_m31",
+                "image_token_id": self.IM_TOKEN_ID,
+                "image_start_token_id": self.IM_START_TOKEN_ID,
+                "image_end_token_id": self.IM_END_TOKEN_ID,
+                "patch_size": image_processor.patch_size,
+                "merge_size": image_processor.merge_size,
+                "default_long_side": DEFAULT_IMAGE_LONG_SIDE,
+            },
+            "decode_needs_media": rope_scaling is not None
+            and "mrope_section" in rope_scaling,
+        }
 
     @cached_property
     def feature_dtype(self) -> torch.dtype:

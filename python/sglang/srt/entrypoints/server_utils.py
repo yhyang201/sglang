@@ -20,7 +20,7 @@ import os
 import re
 import tempfile
 import threading
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from starlette.routing import Mount
@@ -218,7 +218,30 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     return result
 
 
-def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
+_MEDIA_PLAN_FAILURES: set = set()
+
+
+def _media_plan(mm_processor) -> Optional[Dict[str, Any]]:
+    media_plan = getattr(mm_processor, "media_plan", None)
+    if media_plan is None:
+        return None
+    try:
+        return media_plan()
+    except Exception:
+        name = type(mm_processor).__qualname__
+        if name not in _MEDIA_PLAN_FAILURES:
+            _MEDIA_PLAN_FAILURES.add(name)
+            logger.warning(
+                "media_plan of %s failed; /model_info reports null",
+                name,
+                exc_info=True,
+            )
+        return None
+
+
+def build_model_info_fields(
+    model_config, server_args, mm_processor=None
+) -> Dict[str, Any]:
     """The `/model_info` fields that describe the loaded model: its
     modalities, `model_type`, `architectures` and, when the model has an
     embedding spec, its resolved embedding plan.
@@ -234,6 +257,7 @@ def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
         "model_type": getattr(model_config.hf_config, "model_type", None),
         "architectures": getattr(model_config.hf_config, "architectures", None),
         # "hf_config": model_config.hf_config.to_dict(),
+        "media_plan": _media_plan(mm_processor),
     }
     embedding_model_spec = getattr(model_config, "embedding_model_spec", None)
     if embedding_model_spec is not None:

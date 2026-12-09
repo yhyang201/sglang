@@ -198,6 +198,9 @@ class TokenSpaceProcessStrategy:
                 spans[index] = _to_contiguous_spans(media_positions)
         return spans
 
+    def media_plan(self, processor):
+        return None
+
     def compute_mrope_positions(self, output: Mapping):
         """Return (mrope_positions, mrope_position_delta), or (None, None) without M-RoPE.
 

@@ -345,6 +345,56 @@ def _video_spec(
     )
 
 
+def rust_mm_family_named(name: str) -> RustMmFamily:
+    return next(f for f in RUST_MM_FAMILIES if f.name == name)
+
+
+def resolve_image_fields(
+    image_processor: Any,
+    *,
+    hf_config: Any,
+    resample: str,
+    image_overrides: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
+    # Rust's fused normalize constants assume that factor. Anything else
+    # would silently produce different features.
+    stages = ("do_resize", "do_rescale", "do_normalize")
+    if not all(getattr(image_processor, stage, True) for stage in stages):
+        return None
+    if getattr(image_processor, "rescale_factor", None) != 1 / 255:
+        return None
+
+    # `--mm-process-config {"image": {...}}`: only pixel-limit overrides are
+    # mirrored by Rust; anything else disables the pipeline.
+    if not set(image_overrides) <= {"min_pixels", "max_pixels"}:
+        return None
+
+    size = getattr(image_processor, "size", None) or {}
+    min_pixels = image_overrides.get(
+        "min_pixels",
+        getattr(image_processor, "min_pixels", None) or size.get("shortest_edge"),
+    )
+    max_pixels = image_overrides.get(
+        "max_pixels",
+        getattr(image_processor, "max_pixels", None) or size.get("longest_edge"),
+    )
+    try:
+        return {
+            "image_token_id": hf_config.image_token_id,
+            "patch_size": image_processor.patch_size,
+            "merge_size": image_processor.merge_size,
+            "temporal_patch_size": image_processor.temporal_patch_size,
+            "min_pixels": int(min_pixels),
+            "max_pixels": int(max_pixels),
+            "image_mean": tuple(float(x) for x in image_processor.image_mean),
+            "image_std": tuple(float(x) for x in image_processor.image_std),
+            "resample": resample,
+        }
+    except (AttributeError, TypeError):  # missing/odd processor attrs
+        return None
+
+
 def rust_mm_family_for(
     mm_processor_cls: Any, model_type: Optional[str]
 ) -> Optional[RustMmFamily]:
@@ -522,43 +572,21 @@ class RustMmProcessor:
         resample = family.image_processors.get(type(image_processor).__name__)
         if resample is None:
             return None
-        # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
-        # Rust's fused normalize constants assume that factor. Anything else
-        # would silently produce different features.
-        stages = ("do_resize", "do_rescale", "do_normalize")
-        if not all(getattr(image_processor, stage, True) for stage in stages):
-            return None
-        if getattr(image_processor, "rescale_factor", None) != 1 / 255:
-            return None
-
-        # `--mm-process-config {"image": {...}}`: only pixel-limit overrides are
-        # mirrored by Rust; anything else disables the pipeline.
-        image_overrides = dict((get_mm().mm_process_config or {}).get("image", {}))
-        if not set(image_overrides) <= {"min_pixels", "max_pixels"}:
-            return None
-
-        size = getattr(image_processor, "size", None) or {}
-        min_pixels = image_overrides.get(
-            "min_pixels",
-            getattr(image_processor, "min_pixels", None) or size.get("shortest_edge"),
+        image_fields = resolve_image_fields(
+            image_processor,
+            hf_config=hf_config,
+            resample=resample,
+            image_overrides=dict(
+                (get_mm().mm_process_config or {}).get("image", {})
+            ),
         )
-        max_pixels = image_overrides.get(
-            "max_pixels",
-            getattr(image_processor, "max_pixels", None) or size.get("longest_edge"),
-        )
+        if image_fields is None:
+            return None
         try:
             spec = RustMmSpec(
                 family=family.name,
                 feature_shm=self._use_feature_shm(),
-                image_token_id=hf_config.image_token_id,
-                patch_size=image_processor.patch_size,
-                merge_size=image_processor.merge_size,
-                temporal_patch_size=image_processor.temporal_patch_size,
-                min_pixels=int(min_pixels),
-                max_pixels=int(max_pixels),
-                image_mean=tuple(float(x) for x in image_processor.image_mean),
-                image_std=tuple(float(x) for x in image_processor.image_std),
-                resample=resample,
+                **image_fields,
                 vision_start_token_id=getattr(hf_config, "vision_start_token_id", None),
                 vision_end_token_id=getattr(hf_config, "vision_end_token_id", None),
                 video_token_id=getattr(hf_config, "video_token_id", None),
