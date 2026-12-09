@@ -64,7 +64,7 @@ select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<S
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
 ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8, StepFun
-ChatFormatter::render_request_with_images(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError>  // MiniMax-M3
+ChatFormatter::render_request_with_images(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError>  // GLM-5.3-Flash, MiniMax-M3, Qwen3.8
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
@@ -123,11 +123,11 @@ once, for the renderer and DeepSeek-V4 and V4.1 alike. The SGLang additions hook
 | `models/deepseek_v4.rs` | `entrypoints/openai/serving_deepseek_recipe.py`, `parser/deepseek_recipe_renderer.py` | Replaces the OAI formatter. It applies SGLang's request semantics (thinking, request and default effort, the env effort, V4.1 numeric budgets, the final assistant turn, `task`, the handler's tool dumps) around deepseek-recipe's Chat Completions conversion and V4 / V4.1 encodings. Media is left to the engine. |
 | `models/pydantic_dump.rs` | `protocol.py` | The message, tool-call and tool dumps that GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8 and StepFun render from. |
 | `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Hands MiniMax-M3's and StepFun's templates the messages SGLang prepared, under a private context key the template is wrapped to read, so Dynamo's content rewrites never reach them. |
-| `models/glm53.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `template_detection.py` | Picked by the template (`_is_glm53`). Builds the template context SGLang builds (message and tool dumps, parsed tool arguments, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter, text parts concatenated as the template does. Media, a `chat_template` kwarg, `-0` and U+001C..U+001F in assistant content are left to the engine. |
+| `models/glm53.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `template_detection.py` | Picked by the template (`_is_glm53`). Builds the template context SGLang builds (message and tool dumps, parsed tool arguments, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter, text parts concatenated as the template does. `render_request_with_images` also renders `image_url` parts with a URL object as `{"type": "image"}`, which GLM-5.3-Flash's template prints as `<|begin_of_image|><|image|><|end_of_image|>`, and returns their sources in message then part order, as Python collects `image_data`; it declines images in tool results or before a continued final message, and a prompt whose image tokens differ from the image count or that holds a video or audio token. Other media, a `chat_template` kwarg, `-0` and U+001C..U+001F in assistant content are left to the engine. |
 | `models/kimi_k25.rs` | the Kimi K2.5 checkpoint's tool encoder | Adds `tools_ts_str` (TypeScript tool declarations) to the kwargs before the Jinja render. |
 | `models/kimi_k3.rs` | `serving_chat.py` (`_prepare_kimi_k3_messages`, `_encode_messages`), the checkpoint's `encoding_k3.py` | Replaces the OAI formatter's request handling. It prepares the messages, tools, thinking effort, `tool_choice` and `response_format` as SGLang does, then calls Dynamo's `KimiK3Formatter`. Shapes Dynamo renders differently are left to the engine. |
 | `models/minimax_m3.rs` | `serving_chat.py` (`_validate_minimax_m3_request`, `_normalize_minimax_m3_request`, `_canonicalize_tool_message_order`, `_apply_jinja_template`), `template_detection.py` | Picked by `model_type == "minimax_m3_vl"` (`is_minimax_m3`), or by the template (`_is_minimax_m3`) without a `config.json`, for M3 and M3.1. Rejects what SGLang's M3 contract rejects (the `thinking` type, a `reasoning_effort` outside low/medium/high/xhigh/max, a `root` message not first, unanswered or unmatched tool calls), maps `thinking` onto `thinking_mode` and settles the effort before and after the server defaults, sorts tool results into tool-call order, and renders with Dynamo's Jinja formatter, tool-argument floats printed as Python prints them. `render_request_with_images` also renders `image_url` parts, each as the template's `]<]image[>[`, and returns their sources in placeholder order after the tool-result sort, as Python collects `image_data`; it declines image parts under a string content format, beside a `tool_reference` part or before a continued final message, and a prompt whose placeholder count differs from the image count. Other media, `tool_reference` parts in tool results or alone in a turn, floats in tool schemas, `-0` in tool arguments, tool arguments nested beyond serde_json's recursion limit, and a `chat_template` kwarg are left to the engine. |
-| `models/qwen38.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `jinja_template_utils.py` | Picked by the template. Builds the template context SGLang builds (message, tool and tool-call dumps, content as the template's content format takes it, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter. A later system turn fails as the template makes it fail, where Dynamo would demote it. Media, a `chat_template` kwarg, and text or numbers that Python's `trim` or `json.dumps` treat unlike Dynamo's are left to the engine. |
+| `models/qwen38.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `jinja_template_utils.py` | Picked by the template. Builds the template context SGLang builds (message, tool and tool-call dumps, content as the template's content format takes it, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter. A later system turn fails as the template makes it fail, where Dynamo would demote it. On the vision template (27B, Flash-Next), `render_request_with_images` also renders `image_url` parts with a URL object as `{"type": "image"}`, which the template prints as `<|vision_start|><|image_pad|><|vision_end|>` (numbered `Picture N: ` under `add_vision_id`), and returns their sources in message then part order; an image in the system turn fails as the template makes it fail. It declines images in tool results, before a continued final message, or beside text holding U+001C..U+001F, and a prompt whose image tokens differ from the image count or that holds `<|video_pad|>` or `<|vision_pad|>`. Other media, a `chat_template` kwarg, and text or numbers that Python's `trim` or `json.dumps` treat unlike Dynamo's are left to the engine. |
 | `models/step3p5.rs` | `serving_chat.py` (`_validate_request`, `_process_messages`, `_apply_jinja_template`), `protocol.py` (`ReasoningEffortType`), `jinja_template_utils.py` | Picked by the template (its `tool_response` turn, `<im_patch>` and Qwen3-Coder tool-call tags), for Step-3.5-Flash, Step-3.7-Flash and Step-5-Preview. Rejects what SGLang rejects before rendering (empty messages, a `tool_choice` naming no tool, invalid or non-object tool arguments, an effort outside the tiers and [0, 0.99], kwargs `apply_chat_template` takes itself, the request's own `chat_template`), reads a numeric-string effort as the float pydantic makes it, builds the template context SGLang builds (message, tool and tool-call dumps, content as the template's content format takes it, kwargs over the effort, server defaults) and renders it with Dynamo's Jinja formatter, which prints argument scalars and floats as Python does. Media, `-0` in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, a server-default `chat_template` kwarg, and `bos_token`, `eos_token` or `unk_token` kwargs (Dynamo's own win over them) are left to the engine. |
 
 `extract_images` (`media.rs`) lists a chat's image sources (`image_url` and
@@ -155,9 +155,9 @@ add a model, follow the
 [`processor-model-parity`](../../.claude/skills/processor-model-parity/SKILL.md)
 skill.
 MiniMax cases can additionally carry `chat_template` to exercise a server-side
-template override with the same checkpoint tokenizer, and `with_images` to render
-on a multimodal server through `render_request_with_images`, checking the image
-sources too.
+template override with the same checkpoint tokenizer. MiniMax, GLM-5.3-Flash and
+Qwen3.8 cases can carry `with_images` to render on a multimodal server through
+`render_request_with_images`, checking the image sources too.
 
 ## mm
 
@@ -286,17 +286,58 @@ RMS `2e-6`). Token IDs, feature shape, mask, positions and offsets stay exact.
 ## mm_plan
 
 ```rust
+ImagePlanner::from_json(&serde_json::Value) -> Result<ImagePlanner, ProcessorError>
+ImagePlanner::new(ImagePlanSpec) -> Result<ImagePlanner, ProcessorError>
+ImagePlanner::plan_request(input_ids, images: &[ImageInput]) -> Result<PlannedRequest, ProcessorError>
 probe_image_size(bytes) -> Result<ImageSize, ProcessorError>
 MinimaxM31ImageSpec::plan_image(ImageSize, ImageOptions) -> Result<ImagePlan, ProcessorError>
 MinimaxM31ImageSpec::plan_request(input_ids, images: &[ImageInput]) -> Result<PlannedRequest, ProcessorError>
+DynamoImageSpec::plan_image(ImageSize) -> Result<ImagePlan, ProcessorError>        // mm-plan + mm
+DynamoImageSpec::plan_request(input_ids, images: &[ImageInput]) -> Result<PlannedRequest, ProcessorError>
 content_digest(bytes) -> String
 ```
 
 SGLang-only, behind the `mm-plan` feature (off by default). It expands image
-placeholders from the image headers alone: no pixels are decoded, and the
-feature does not link `dynamo-multimodal` or an image decoder. It is for a host
-that needs the expanded ids and the per-image grid before preprocessing, such
-as a router. No host uses it yet.
+placeholders from the image headers alone: no pixels are decoded. On its own the
+feature does not link `dynamo-multimodal` or an image decoder, and plans only
+MiniMax-M3.1. With the `mm` feature also on, it plans the Qwen-VL and
+GLM-5.3-Flash families through `dynamo-multimodal`'s metadata-only token counts;
+that build links `dynamo-multimodal`, so `turbojpeg-sys` (built with cmake) and
+`image` are in the tree, although the planner never decodes pixels. It is for a
+host that needs the expanded ids before preprocessing, such as a router.
+
+`ImagePlanner` is the model-independent entry point. Build it from the
+`media_plan.image` object an engine publishes on `/model_info`; the object's
+`family` field selects an `ImagePlanSpec` arm, and the other fields are that
+family's spec:
+
+```json
+{"family": "minimax_m31", "image_token_id": 200025, "image_start_token_id": 200024,
+ "image_end_token_id": 200026, "patch_size": 14, "merge_size": 2, "default_long_side": 2016}
+```
+
+With `mm`, the `qwen_vl` and `glm5_next` families take `dynamo-multimodal`'s own
+`ProcessorSpec` JSON, restricted to the keys below; the `glm5_next` spec must be
+the metadata-only form (no `image_mean`, `image_std`, `resample` or `video`):
+
+```json
+{"family": "qwen_vl", "image_token_id": 248056, "patch_size": 16, "merge_size": 2,
+ "temporal_patch_size": 2, "min_pixels": 65536, "max_pixels": 16777216,
+ "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "resample": "aten_u8"}
+{"family": "glm5_next", "image_token_id": 154854, "video_token_id": 154855, "patch_size": 14,
+ "merge_size": 2, "temporal_patch_size": 2, "patch_expand_factor": 1,
+ "min_image_tokens": 16, "max_image_tokens": 8000}
+```
+
+An unknown family (including `qwen_vl` and `glm5_next` without `mm`), a missing
+or unknown field, a spec Dynamo rejects, or a setting the family's planner does
+not mirror (such as `max_pixels` for MiniMax) is an error, not a panic; a host
+treats it as "no planner" and leaves the media to the engine. `plan_request`
+then has the family's own `plan_request` behaviour.
+
+Each `ImagePlan` carries the probed size, the token count and, where the family
+computes one, the resized size and grid (`ImageGrid`); the Dynamo-backed
+families leave the grid out.
 
 `probe_image_size` reads the size PIL reports after SGLang's
 `media_io.py::_load_image`: the header size of a PNG, JPEG, GIF, WebP or BMP,
@@ -311,6 +352,18 @@ with the default long side or the per-image `max_long_side_pixel`, then
 image its resized size, grid, inclusive token offsets and the BLAKE3 digest of
 its bytes. A server-side image `max_pixels` (`--mm-process-config`) is not
 supported and is an error.
+
+`DynamoImageSpec` counts each image's tokens with Dynamo's `num_media_tokens`
+from the probed (EXIF-oriented) size, then expands only the image token:
+`qwen_vl` through `token_layout::layout_by_placeholder` on `image_token_id`
+(`<|image_pad|>`; Dynamo has no Qwen `layout_from_metadata`), `glm5_next`
+through Dynamo's `layout_from_metadata` on `<|image|>`, which refuses a prompt
+holding `video_token_id`. The delimiters stay as rendered. The number of images
+must equal the number of image tokens. Like Python's decoder, it refuses an
+image above 2 x 89,478,485 pixels; Dynamo refuses a Qwen aspect ratio above 200,
+as Python does. A per-image `max_long_side_pixel` is an error. A parity sweep of
+about 145,000 sizes per checkpoint (1 to 65535 px) matched SGLang's Python
+expansion for Qwen3-VL, Qwen3.5, Qwen3.8-Flash-Next, Qwen4 and GLM-5.3-Flash.
 
 ## parser
 

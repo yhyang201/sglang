@@ -4183,6 +4183,7 @@ dependencies = [
  "dynamo-tokenizers",
  "futures",
  "hf-hub",
+ "ipnet",
  "minijinja",
  "regex",
  "serde",

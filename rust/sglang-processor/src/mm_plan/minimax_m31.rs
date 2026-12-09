@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 use super::{
-    ImageInput, ImageOptions, ImagePlan, ImageSize, PlannedImage, PlannedRequest,
+    ImageGrid, ImageInput, ImageOptions, ImagePlan, ImageSize, PlannedImage, PlannedRequest,
     WrappedImageTokens, content_digest, probe_image_size,
 };
 use crate::ProcessorError;
@@ -13,6 +13,7 @@ const MAX_LONG_SIDE_PIXEL: i64 = 3584;
 const MAX_ASPECT_RATIO: f64 = 200.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MinimaxM31ImageSpec {
     pub image_token_id: i32,
     pub image_start_token_id: i32,
@@ -56,6 +57,16 @@ fn aligned_size(
 }
 
 impl MinimaxM31ImageSpec {
+    pub(super) fn validate(&self) -> Result<(), ProcessorError> {
+        self.factor()?;
+        if self.max_pixels.is_some() {
+            return Err(ProcessorError::Internal(
+                "minimax_m31 plan: a server image max_pixels is not supported".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn factor(&self) -> Result<u32, ProcessorError> {
         match self.patch_size.checked_mul(self.merge_size) {
             Some(factor) if factor > 0 => Ok(factor),
@@ -100,16 +111,15 @@ impl MinimaxM31ImageSpec {
                 resized.width, resized.height
             )));
         }
-        let grid_thw = [
+        let thw = [
             1,
             resized.height / self.patch_size,
             resized.width / self.patch_size,
         ];
         Ok(ImagePlan {
-            height: resized.height,
-            width: resized.width,
-            grid_thw,
-            num_tokens: grid_thw[1] * grid_thw[2] / (self.merge_size * self.merge_size),
+            size,
+            num_tokens: thw[1] * thw[2] / (self.merge_size * self.merge_size),
+            grid: Some(ImageGrid { resized, thw }),
         })
     }
 
