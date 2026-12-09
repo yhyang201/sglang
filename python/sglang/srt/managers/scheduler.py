@@ -111,6 +111,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
+from sglang.srt.disaggregation.decode_media_elision import DecodeMediaElisionGuard
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.mode import (
@@ -561,6 +562,7 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    media_elision_guard: Optional[DecodeMediaElisionGuard] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -654,6 +656,7 @@ class Scheduler(
 
         # Init tokenizer
         self.init_tokenizer()
+        self.maybe_init_media_elision_guard()
 
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
@@ -2929,6 +2932,12 @@ class Scheduler(
     def init_grammar_manager(self) -> None:
         self.grammar_manager = GrammarManager(self)
 
+    def maybe_init_media_elision_guard(self) -> None:
+        if self.model_config.is_multimodal:
+            self.media_elision_guard = DecodeMediaElisionGuard.from_processor(
+                self._mm_processor
+            )
+
     def maybe_init_mm_feature_receive_budget(self) -> None:
         self.mm_feature_receive_budget = None
         if get_mm().mm_feature_transport == "cuda_vmm":
@@ -4135,6 +4144,12 @@ class Scheduler(
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
+
+        if (
+            self.media_elision_guard is not None
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+        ):
+            self.media_elision_guard.bind(req)
 
         # initialize before returning
         self.init_req_max_new_tokens(req)

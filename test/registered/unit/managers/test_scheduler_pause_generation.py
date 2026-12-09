@@ -18,6 +18,7 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransfer
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
+from sglang.srt.disaggregation.decode_media_elision import DecodeMediaElisionGuard
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
@@ -770,6 +771,33 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 else:
                     requeued = [entry["req"] for entry in requeue_log]
                     self.assertEqual((aborted, requeued), ([sent], [plain, unsent]))
+
+    def test_pd_decode_retract_aborts_a_media_elided_request(self):
+        scheduler = self._new_scheduler()
+        scheduler.disagg_decode_prealloc_queue = MagicMock()
+        self._spy_requeue(scheduler)
+        get_context().override("test", disaggregation_mode="decode")
+        guard = DecodeMediaElisionGuard(placeholder_token_ids=frozenset({9}))
+        plain = self._make_req("plain")
+        elided = Req(
+            rid="elided",
+            origin_input_text="",
+            origin_input_ids=[1, 9, 3],
+            sampling_params=SamplingParams(),
+        )
+        for req in (plain, elided):
+            guard.bind(req)
+            req.output_ids.append(7)
+        scheduler.running_batch = self._make_batch(
+            scheduler, reqs=[plain, elided], with_tensors=True
+        )
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        aborted = [c.args[1] for c in scheduler.send_abort_output.call_args_list]
+        queue = scheduler.disagg_decode_prealloc_queue
+        held = [c.args[0] for c in queue.hold_rebootstrap.call_args_list]
+        self.assertEqual((aborted, held), ([elided], [plain]))
 
     def test_retract_aborts_beam_groups_and_drops_the_beam_tail(self):
         scheduler = self._new_scheduler()
