@@ -26,6 +26,18 @@ const RESERVED_KWARGS: &[&str] = &[
     "tools",
 ];
 
+const IMAGE_PLACEHOLDER: &str = "<|begin_of_image|><|image|><|end_of_image|>";
+
+const IMAGE_TOKENS: &[&str] = &["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"];
+
+const OTHER_MEDIA_TOKENS: &[&str] = &[
+    "<|begin_of_video|>",
+    "<|video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+];
+
 /// `template_detection._is_glm53`: GLM-4.5's prompt and tool-call format, with a
 /// `Reasoning Effort:` header in place of the `enable_thinking` toggle.
 pub(crate) fn is_glm53(template: &str) -> bool {
@@ -47,6 +59,7 @@ pub(crate) fn render(
     formatter: &PromptFormatter,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<String>>,
 ) -> Result<(String, String), RenderError> {
     let args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
@@ -55,9 +68,15 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(template_message)
+        .map(|message| template_message(message, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
+    let rendered_images = images.as_deref().map_or(0, Vec::len);
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    if rendered_images > 0 && !prefix.is_empty() {
+        return Err(RenderError::Declined(
+            "images with continue_final_message".into(),
+        ));
+    }
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -88,6 +107,19 @@ pub(crate) fn render(
             args,
         })
         .map_err(|error| format!("{error:#}"))?;
+    if images.is_some()
+        && (IMAGE_TOKENS
+            .iter()
+            .any(|token| prompt.matches(token).count() != rendered_images)
+            || prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images
+            || OTHER_MEDIA_TOKENS
+                .iter()
+                .any(|token| prompt.contains(token)))
+    {
+        return Err(RenderError::Declined(
+            "media tokens that do not match the images".into(),
+        ));
+    }
     Ok((prompt, prefix))
 }
 
@@ -166,7 +198,10 @@ fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
-fn template_message(message: Value) -> Result<Value, RenderError> {
+fn template_message(
+    message: Value,
+    mut images: Option<&mut Vec<String>>,
+) -> Result<Value, RenderError> {
     let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
@@ -183,6 +218,15 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
                 Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                Some("image_url") if message["role"] != "tool" => {
+                    let (Some(images), Some(url)) =
+                        (images.as_deref_mut(), part["image_url"]["url"].as_str())
+                    else {
+                        return Err(RenderError::Declined("GLM-5.3 media".into()));
+                    };
+                    images.push(url.to_owned());
+                    Ok(json!({"type": "image"}))
                 }
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
@@ -322,5 +366,84 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
+    }
+
+    const IMAGE_TEMPLATE: &str = concat!(
+        "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+        "{%- for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}{% if p.type == 'image' %}",
+        "<|begin_of_image|><|image|><|end_of_image|>{% elif p.type == 'text' %}{{ p.text }}",
+        "{% endif %}{% endfor %}{% endif %}{% endfor %}"
+    );
+
+    fn image(url: &str) -> serde_json::Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn render_images(
+        request: serde_json::Value,
+    ) -> Result<(String, Vec<String>), crate::render::TemplateError> {
+        ChatFormatter::from_tokenizer_config(&json!({"chat_template": IMAGE_TEMPLATE}))
+            .unwrap()
+            .render_request_with_images(request, &std::collections::HashMap::new())
+            .map(|(prompt, _, images)| (prompt.into_text(), images))
+    }
+
+    #[test]
+    fn images_render_in_placeholder_order() {
+        let image_tokens = "<|begin_of_image|><|image|><|end_of_image|>";
+        let request = json!({"messages": [
+            {"role": "system", "content": [{"type": "text", "text": "s"}, image("a")]},
+            {"role": "user", "content": [image("b"), {"type": "text", "text": "x"}, image("c")]},
+        ]});
+        let (prompt, images) = render_images(request.clone()).unwrap();
+        assert_eq!(
+            prompt,
+            format!("<|system|>s{image_tokens}<|user|>{image_tokens}x{image_tokens}")
+        );
+        assert_eq!(images, ["a", "b", "c"]);
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": IMAGE_TEMPLATE}))
+                .unwrap();
+        assert!(matches!(
+            formatter.render_request(request, &std::collections::HashMap::new()),
+            Err(crate::render::TemplateError::NeedsRenderFallback { .. })
+        ));
+    }
+
+    #[test]
+    fn unrenderable_images_fall_back() {
+        let user = |content: serde_json::Value| json!({"messages": [{"role": "user", "content": content}]});
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let requests = [
+            user(json!([image("a"), {"type": "video_url", "video_url": {"url": "v"}}])),
+            user(json!([{"type": "input_image", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": "a"}])),
+            user(json!([image("a"), text("<|image|>")])),
+            user(json!([image("a"), text("<|video|>")])),
+            json!({"messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c", "content": [image("a")]},
+            ]}),
+            json!({
+                "messages": [
+                    {"role": "user", "content": [image("a")]},
+                    {"role": "assistant", "content": "partial"},
+                ],
+                "continue_final_message": true,
+            }),
+        ];
+        for request in requests {
+            assert!(
+                matches!(
+                    render_images(request.clone()),
+                    Err(crate::render::TemplateError::NeedsRenderFallback { .. })
+                ),
+                "{request}"
+            );
+        }
     }
 }

@@ -37,6 +37,7 @@ os.environ["SGLANG_DSV41_REASONING_EFFORT"] = ""
 from sglang.srt.entrypoints.openai import chat_encoding
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.hf_transformers.mistral_utils import is_mistral_common_tokenizer
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.parser.jinja_template_utils import detect_jinja_template_content_format
 from sglang.srt.parser.template_manager import TemplateManager
@@ -107,6 +108,11 @@ def serving_chat(
     server._encoding_adapter = server._build_chat_encoding_adapter()
     server._tokenizer_auto_adds_specials = len(tokenizer.encode("")) > 0
     server._prompt_text_round_trip_is_lossy = server._probe_prompt_text_round_trip()
+    server._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(tokenizer)
+    server.default_chat_template_kwargs = {}
+    server._template_reads_reasoning_content = (
+        server._chat_template_reads_reasoning_content()
+    )
     server._chat_template_cache = OrderedDict()
     return server
 
