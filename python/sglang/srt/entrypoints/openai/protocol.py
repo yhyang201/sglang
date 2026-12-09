@@ -1146,6 +1146,7 @@ class ChatCompletionRequest(PDRoutingFields):
     # tokenization entirely.  Messages are still used to derive stop tokens
     # and tool_call_constraint.
     input_ids: Optional[List[int]] = None
+    expected_input_ids: Optional[List[int]] = None
 
     # For request id
     rid: Optional[Union[List[str], str]] = None

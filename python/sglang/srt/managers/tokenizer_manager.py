@@ -104,6 +104,7 @@ from sglang.srt.managers.embedding_truncation import (
     embedding_input_token_limit,
     truncate_embedding_input,
 )
+from sglang.srt.managers.expected_input_ids import verify_expected_input_ids
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -1645,6 +1646,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             mm_inputs = None
 
+        if isinstance(obj, GenerateReqInput):
+            verify_expected_input_ids(
+                expected_input_ids=obj.expected_input_ids, input_ids=input_ids
+            )
+
         input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
             obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
         )
@@ -2489,6 +2495,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     else None
                 ),
             )
+            if isinstance(req, GenerateReqInput):
+                verify_expected_input_ids(
+                    expected_input_ids=req.expected_input_ids, input_ids=input_ids
+                )
             self._validate_one_request(req, input_ids)
             tokenized_objs.append(
                 self._create_tokenized_object(

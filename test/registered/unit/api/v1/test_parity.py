@@ -53,6 +53,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
         "bidir_prefix_len",
         "conversation_id",
         "encoder_urls",
+        "expected_input_ids",
         "external_trace_header",
         "http_worker_ipc",
         "image_max_dynamic_patch",

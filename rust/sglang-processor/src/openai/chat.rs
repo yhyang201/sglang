@@ -385,6 +385,7 @@ impl ChatRequest {
 /// Fields that change behavior this module does not reproduce yet.
 const UNSUPPORTED_FIELDS: &[&str] = &[
     "input_ids",
+    "expected_input_ids",
     "return_hidden_states",
     "return_routed_experts",
     "return_cached_tokens_details",
@@ -1656,6 +1657,32 @@ mod tests {
                 unsupported(messages.clone()),
                 Some("invalid_request"),
                 "{messages}"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_prompt_ids_go_to_the_engine() {
+        let settings = OpenAiSettings::default();
+        for field in ["input_ids", "expected_input_ids"] {
+            let body = serde_json::to_vec(&json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                field: [1, 2, 3]
+            }))
+            .unwrap();
+            let lowered = lower_chat(
+                &body,
+                &OpenAiHeaders::default(),
+                &settings,
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            );
+            assert_eq!(
+                lowered.err().map(|reason| reason.0),
+                Some("unsupported_chat_feature"),
+                "{field}"
             );
         }
     }

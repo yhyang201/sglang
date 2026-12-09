@@ -1421,6 +1421,7 @@ class OpenAIServingChat(OpenAIServingBase):
             video_max_dynamic_patch=vid_max_dynamic_patch,
             max_dynamic_patch=request.max_dynamic_patch,
             use_audio_in_video=request.use_audio_in_video,
+            expected_input_ids=request.expected_input_ids,
             return_prompt_token_ids=(
                 request.return_prompt_token_ids
                 or request.return_token_ids
@@ -1950,10 +1951,13 @@ class OpenAIServingChat(OpenAIServingBase):
         # When input_ids are provided, skip template tokenization entirely;
         # only stop tokens and tool_call_constraint are needed.
         if request.input_ids is not None:
+            image_data = request._input_image_data
+            if image_data is None and is_multimodal and self._renders_with_jinja():
+                image_data = self._collect_message_images(request) or None
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
-                image_data=request._input_image_data,
+                image_data=image_data,
                 audio_data=None,
                 video_data=None,
                 modalities=[],
@@ -2091,6 +2095,43 @@ class OpenAIServingChat(OpenAIServingBase):
         request._input_image_data = prompt.image_data or None
         request._drops_unlisted_tool_calls = True
         return prompt
+
+    def _renders_with_jinja(self) -> bool:
+        return (
+            self.template_manager.chat_template_name is None
+            and self._encoding_adapter is None
+            and self.chat_encoding_spec is None
+        )
+
+    def _collect_message_images(self, request: ChatCompletionRequest) -> list:
+        image_data = []
+        video_data = []
+        audio_data = []
+        messages = [msg.model_dump() for msg in request.messages]
+        sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
+        if (
+            self.template_manager.jinja_template_may_reorder_tool_results
+            or sort_text_runs
+        ):
+            messages = self._canonicalize_tool_message_order(
+                messages, sort_text_runs=sort_text_runs
+            )
+        for msg_dict in messages:
+            if msg_dict.get("content") is None:
+                msg_dict["content"] = ""
+            process_content_for_template_format(
+                msg_dict,
+                self.template_manager.jinja_template_content_format,
+                image_data,
+                video_data,
+                audio_data,
+                [],
+            )
+        if video_data or audio_data:
+            raise ValueError(
+                "input_ids with video or audio content is not supported"
+            )
+        return image_data
 
     def _apply_jinja_template(
         self,
