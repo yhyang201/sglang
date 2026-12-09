@@ -87,7 +87,7 @@ pub struct TokenizerRegistry {
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
 /// `tokenizer.json`'s added tokens (DeepSeek-V4 family).
-pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>"];
+pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>", "]<]image[>["];
 
 /// Ids that follow each image placeholder in a chat's routing ids (see
 /// [`tag_images`]): [`MEDIA_TAG_MARK`], then two from the image's identity.
@@ -109,16 +109,28 @@ pub const MEDIA_TAG_MARK: u32 = u32::MAX;
 /// it. These ids never reach an engine nor a token count: a chat with media is
 /// ineligible for `input_ids` forwarding, and counts use the untagged ids.
 pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String]) -> Vec<u32> {
-    if placeholders.is_empty() || images.is_empty() {
+    tag_media(
+        ids,
+        placeholders,
+        images.iter().map(|source| media_tag(source)),
+    )
+}
+
+fn tag_media(
+    ids: Vec<u32>,
+    placeholders: &[u32],
+    tags: impl Iterator<Item = [u32; MEDIA_TAG_LEN]>,
+) -> Vec<u32> {
+    let mut tags = tags.peekable();
+    if placeholders.is_empty() || tags.peek().is_none() {
         return ids;
     }
-    let mut tagged = Vec::with_capacity(ids.len() + images.len() * MEDIA_TAG_LEN);
-    let mut images = images.iter();
+    let mut tagged = Vec::with_capacity(ids.len() + tags.size_hint().0 * MEDIA_TAG_LEN);
     for id in ids {
         tagged.push(id);
         if placeholders.contains(&id) {
-            if let Some(source) = images.next() {
-                tagged.extend(media_tag(source));
+            if let Some(tag) = tags.next() {
+                tagged.extend(tag);
             }
         }
     }
@@ -129,11 +141,21 @@ pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String])
 /// source's SHA-256, as a URL or data URL is the identity the engine's own
 /// image hash follows.
 fn media_tag(source: &str) -> [u32; MEDIA_TAG_LEN] {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(source.as_bytes());
+    let decoded = chat_formatter::decode_data_url(source);
+    content_tag(decoded.as_deref().unwrap_or(source.as_bytes()))
+}
+
+fn content_tag(content: &[u8]) -> [u32; MEDIA_TAG_LEN] {
+    digest_tag(&sglang_processor::mm_plan::content_digest(content))
+}
+
+fn digest_tag(digest: &str) -> [u32; MEDIA_TAG_LEN] {
+    let hex = digest
+        .strip_prefix("blake3:")
+        .expect("a blake3 content digest");
     let mut tag = [MEDIA_TAG_MARK; MEDIA_TAG_LEN];
     for (i, word) in tag[1..].iter_mut().enumerate() {
-        *word = u32::from_be_bytes(digest[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+        *word = u32::from_str_radix(&hex[i * 8..i * 8 + 8], 16).expect("hex digest");
     }
     tag
 }
@@ -388,6 +410,24 @@ impl TokenizerRegistry {
         request: &serde_json::Value,
     ) -> Option<Vec<u32>> {
         crate::off_worker::run(|| self.encode_chat_now(model_id, request, true))
+    }
+
+    pub fn encode_image_chat(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        planner: &sglang_processor::mm_plan::ImagePlanner,
+    ) -> Option<chat_formatter::ImageChatIds> {
+        let entry = Arc::clone(&*self.formatters.get(model_id)?);
+        if !entry.formatter.expands_images(request) {
+            return None;
+        }
+        let tokenizer = self.get(model_id)?;
+        crate::off_worker::run(|| {
+            entry
+                .formatter
+                .encode_image_chat(&tokenizer, request, planner)
+        })
     }
 
     fn encode_chat_now(
@@ -794,6 +834,42 @@ mod tests {
     }
 
     #[test]
+    fn inline_image_tag_follows_its_bytes_not_its_mime() {
+        let png = media_tag("data:image/png;base64,aGVsbG8=");
+        assert_eq!(png, media_tag("data:image/jpeg;base64,aGVsbG8="));
+        assert_eq!(png, content_tag(b"hello"));
+        assert_ne!(png, media_tag("data:image/png;base64,d29ybGQ="));
+        assert_eq!(png[0], MEDIA_TAG_MARK);
+        assert_eq!(
+            media_tag("data:image/png;base64,"),
+            [MEDIA_TAG_MARK, 0xaf13_49b9, 0xf5f9_a1a6]
+        );
+    }
+
+    #[test]
+    fn non_data_image_is_tagged_from_its_source() {
+        let url = "https://example.com/a.png";
+        assert_eq!(media_tag(url), content_tag(url.as_bytes()));
+        assert_ne!(media_tag(url), media_tag("https://example.com/b.png"));
+        let not_base64 = "data:image/png,aGVsbG8=";
+        assert_eq!(media_tag(not_base64), content_tag(not_base64.as_bytes()));
+        let malformed = "data:image/png;base64,!!";
+        assert_eq!(media_tag(malformed), content_tag(malformed.as_bytes()));
+        assert_eq!(media_tag(url)[0], MEDIA_TAG_MARK);
+    }
+
+    #[test]
+    fn digest_tag_reads_the_leading_digest_bytes() {
+        let digest = sglang_processor::mm_plan::content_digest(b"hello");
+        assert_eq!(digest_tag(&digest), content_tag(b"hello"));
+        let words = (
+            u32::from_str_radix(&digest[7..15], 16).unwrap(),
+            u32::from_str_radix(&digest[15..23], 16).unwrap(),
+        );
+        assert_eq!(digest_tag(&digest), [MEDIA_TAG_MARK, words.0, words.1]);
+    }
+
+    #[test]
     fn media_token_ids_come_from_added_tokens() {
         let json = serde_json::json!({"added_tokens": [
             {"id": 7, "content": "<｜begin▁of▁sentence｜>"},
@@ -801,6 +877,21 @@ mod tests {
         ]});
         assert_eq!(media_token_ids(&json), [128_815]);
         assert!(media_token_ids(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn minimax_image_placeholder_is_a_media_token() {
+        let json = serde_json::json!({"added_tokens": [
+            {"id": 200_024, "content": "]<]start of image[>["},
+            {"id": 200_025, "content": "]<]image[>["}
+        ]});
+        let placeholders = media_token_ids(&json);
+        assert_eq!(placeholders, [200_025]);
+        let images = ["a".to_string()];
+        let tagged = tag_images(vec![1, 200_025, 2], &placeholders, &images);
+        assert_eq!(&tagged[..2], &[1, 200_025]);
+        assert_eq!(tagged[2..2 + MEDIA_TAG_LEN], media_tag("a"));
+        assert_eq!(tagged[2 + MEDIA_TAG_LEN..], [2]);
     }
 
     #[test]

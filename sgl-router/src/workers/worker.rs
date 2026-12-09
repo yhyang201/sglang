@@ -3,6 +3,7 @@
 
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
+use crate::workers::introspect::MediaPlan;
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
 use sglang_processor::openai::OpenAiSettings;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -55,6 +56,9 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    pub media_plan: Option<Arc<MediaPlan>>,
+    pub decode_radix_cache: Option<bool>,
+    pub hisparse: Option<bool>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -66,6 +70,9 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_plan: None,
+            decode_radix_cache: None,
+            hisparse: None,
         }
     }
 }
@@ -268,6 +275,9 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    media_plan: Option<Arc<MediaPlan>>,
+    decode_radix_cache: Option<bool>,
+    hisparse: Option<bool>,
 }
 
 impl Worker {
@@ -290,6 +300,9 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            media_plan,
+            decode_radix_cache,
+            hisparse,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -322,11 +335,30 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            media_plan,
+            decode_radix_cache,
+            hisparse,
         }
     }
 
     pub fn openai_settings(&self) -> Option<&Arc<OpenAiSettings>> {
         self.openai.as_ref()
+    }
+
+    pub fn media_plan(&self) -> Option<&Arc<MediaPlan>> {
+        self.media_plan.as_ref()
+    }
+
+    pub fn decode_radix_cache(&self) -> Option<bool> {
+        self.decode_radix_cache
+    }
+
+    pub fn hisparse(&self) -> Option<bool> {
+        self.hisparse
+    }
+
+    pub fn reuses_no_raw_prompt_ids(&self) -> bool {
+        self.decode_radix_cache == Some(false) && self.hisparse == Some(false)
     }
 
     pub fn supports_inline_system(&self) -> bool {
@@ -523,6 +555,26 @@ mod tests {
     use super::*;
     use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
     use std::time::Duration;
+
+    #[test]
+    fn only_explicitly_disabled_raw_id_reuse_is_trusted() {
+        let settings = [None, Some(true), Some(false)];
+        for decode_radix_cache in settings {
+            for hisparse in settings {
+                let profile = EngineProfile {
+                    decode_radix_cache,
+                    hisparse,
+                    ..EngineProfile::from(WireProtocol::default())
+                };
+                let worker = Worker::with_cb_config(WorkerSpec::default(), None, profile);
+                assert_eq!(
+                    worker.reuses_no_raw_prompt_ids(),
+                    decode_radix_cache == Some(false) && hisparse == Some(false),
+                    "{decode_radix_cache:?} {hisparse:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn load_guard_increments_and_decrements() {

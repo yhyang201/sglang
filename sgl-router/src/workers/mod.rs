@@ -9,7 +9,7 @@ pub mod registry;
 pub mod worker;
 
 pub use decode_gate::{DecodeGate, DecodeSlot};
-pub use introspect::{ServerInfo, WorkerIntrospector};
+pub use introspect::{MediaPlan, ServerInfo, WorkerIntrospector};
 pub use registry::WorkerRegistry;
 pub use worker::WireProtocol;
 pub use worker::{paired_prefills, Worker};

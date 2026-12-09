@@ -365,10 +365,11 @@ async fn dispatch_once<T: Transport>(
                 ),
                 decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
             );
+            let decode_body = request.decode_body(&body, decode.reuses_no_raw_prompt_ids());
             let decode_leg = Leg::new(
                 dp_aware,
                 headers,
-                &body,
+                decode_body.as_ref().unwrap_or(&body),
                 &additions,
                 decode_rank,
                 prefill_rank,

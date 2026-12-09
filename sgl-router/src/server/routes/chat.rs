@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod forward;
+mod media_prefetch;
 mod openai;
 mod pd_metadata;
 mod preparation;
@@ -24,7 +25,7 @@ use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
 use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::workers::Worker;
+use crate::workers::{MediaPlan, Worker};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
@@ -259,6 +260,10 @@ async fn prepare<'a>(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(PreparedRequest, ModelRouting<'a>), ApiError> {
+    let body = match endpoint {
+        Endpoint::Chat => media_prefetch::inline_remote_images(ctx, body).await,
+        _ => body,
+    };
     off_worker::run_for_body(body.len(), || prepare_now(ctx, endpoint, headers, body))
 }
 
@@ -286,8 +291,12 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let media_plan = matches!(endpoint, Endpoint::Chat)
+                .then(|| model_media_plan(ctx, &model))
+                .flatten();
             ctx.preprocessor.openai(
                 model_openai_settings(ctx, &model).as_deref(),
+                media_plan.as_deref(),
                 path,
                 model,
                 fields,
@@ -825,6 +834,15 @@ fn parse_optional_positive_f64_header(
     Ok(Some(parsed))
 }
 
+fn model_media_plan(ctx: &AppContext, model: &ModelId) -> Option<Arc<MediaPlan>> {
+    let workers = ctx.registry.workers_for(model);
+    let first = Arc::clone(workers.first()?.media_plan()?);
+    workers
+        .iter()
+        .all(|w| w.media_plan() == Some(&first))
+        .then_some(first)
+}
+
 /// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
 fn model_openai_settings(ctx: &AppContext, model: &ModelId) -> Option<Arc<OpenAiSettings>> {
     let workers = ctx.registry.workers_for(model);
@@ -844,6 +862,55 @@ mod tests {
     use crate::off_worker::test_support::{slow_chat_body, slow_template_dir, time_beside_a_timer};
     use crate::tokenizer::TokenizerRegistry;
     use std::time::Duration;
+
+    #[test]
+    fn media_plan_needs_every_worker_to_agree() {
+        use crate::discovery::{WorkerMode, WorkerSpec};
+        use crate::workers::{EngineProfile, WireProtocol};
+        let plan = |decode_needs_media: bool| {
+            MediaPlan::from_json(&serde_json::json!({
+                "image": {
+                    "family": "minimax_m31",
+                    "image_token_id": 200025,
+                    "image_start_token_id": 200024,
+                    "image_end_token_id": 200026,
+                    "patch_size": 14,
+                    "merge_size": 2,
+                    "default_long_side": 2016
+                },
+                "decode_needs_media": decode_needs_media
+            }))
+            .map(Arc::new)
+        };
+        let model = ModelId("stub-model".into());
+        let with_workers = |plans: Vec<Option<Arc<MediaPlan>>>| {
+            let ctx = AppContext::stub();
+            for (i, (media_plan, mode)) in plans
+                .into_iter()
+                .zip([WorkerMode::Prefill, WorkerMode::Decode, WorkerMode::Decode])
+                .enumerate()
+            {
+                let spec = WorkerSpec {
+                    id: WorkerId(format!("w{i}")),
+                    url: format!("http://w{i}:30000"),
+                    mode,
+                    model_ids: vec![model.clone()],
+                    ..Default::default()
+                };
+                let profile = EngineProfile {
+                    media_plan,
+                    ..EngineProfile::from(WireProtocol::default())
+                };
+                ctx.registry.add_with_cb(spec, None, profile).unwrap();
+            }
+            model_media_plan(&ctx, &model).map(|plan| plan.decode_needs_media)
+        };
+        assert_eq!(with_workers(vec![plan(false), plan(false)]), Some(false));
+        assert_eq!(with_workers(vec![plan(false), plan(true)]), None);
+        assert_eq!(with_workers(vec![plan(false), None]), None);
+        assert_eq!(with_workers(vec![None, plan(false)]), None);
+        assert_eq!(with_workers(vec![]), None);
+    }
 
     #[test]
     fn max_body_bytes_resolves_from_the_env_value() {

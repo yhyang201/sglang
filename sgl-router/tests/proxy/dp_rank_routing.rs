@@ -93,6 +93,9 @@ fn context(
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_plan: None,
+            decode_radix_cache: None,
+            hisparse: None,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }
