@@ -912,13 +912,7 @@ async fn register_one(
     // path quiet, matching why its own progress message stays at `debug!`.
     let previous = registry.get(&spec.id);
     let previous_protocol = previous.as_ref().map(|w| w.protocol());
-    let previous_media = previous.as_ref().map(|w| {
-        (
-            w.media_plan().cloned(),
-            w.decode_radix_cache(),
-            w.hisparse(),
-        )
-    });
+    let previous_image_expansion = previous.as_ref().map(|w| w.router_image_expansion());
     let previous_inline_system = previous.map(|w| w.supports_inline_system());
     let cb = cfg.as_ref().and_then(|c| cb_config_for_spec(&spec, c));
     // The profile rides beside the spec rather than on it: `WorkerSpec` is the
@@ -930,15 +924,8 @@ async fn register_one(
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
-        media_plan: info.media_plan.map(Arc::new),
-        decode_radix_cache: info.decode_radix_cache,
-        hisparse: info.hisparse,
+        router_image_expansion: info.router_image_expansion,
     };
-    let media = (
-        profile.media_plan.clone(),
-        profile.decode_radix_cache,
-        profile.hisparse,
-    );
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
         // time. Log loudly so the operator notices the conflicting
@@ -963,15 +950,12 @@ async fn register_one(
              worker of the model reports supports_inline_system",
         );
     }
-    if previous_media.as_ref() != Some(&media) {
+    if previous_image_expansion != Some(info.router_image_expansion) {
         tracing::info!(
             worker_url = %worker_url,
-            media_plan = ?media.0.as_ref().map(|plan| plan.image.spec()),
-            decode_needs_media = ?media.0.as_ref().map(|plan| plan.decode_needs_media),
-            decode_radix_cache = ?media.1,
-            hisparse = ?media.2,
-            "chat images are expanded by the router only while every worker of the model \
-             reports the same media plan",
+            router_image_expansion = info.router_image_expansion,
+            "the router expands chat images only while every worker of the model reports \
+             router_image_expansion",
         );
     }
     if previous_protocol != Some(protocol) {

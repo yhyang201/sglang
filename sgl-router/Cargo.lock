@@ -4018,10 +4018,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "base64 0.22.1",
  "blake3",
  "dynamo-multimodal",
  "dynamo-protocols",
  "dynamo-renderer",
+ "dynamo-tokenizers",
  "futures",
  "hf-hub",
  "ipnet",

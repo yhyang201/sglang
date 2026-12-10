@@ -11,6 +11,7 @@ use anyhow::Result;
 use chat_formatter::ChatFormatter;
 use dashmap::DashMap;
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
+use sglang_processor::mm_plan::{ImageFamily, ImagePlanner, ModelConfigs};
 use sglang_processor::openai::{ChatModel, OpenAiTokenizer, ReasoningToggle, TokenPieces};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -83,11 +84,12 @@ pub struct TokenizerRegistry {
     chat_model: ChatModel,
     /// Ids of the placeholder tokens a rendered chat carries for its images.
     media_token_ids: Vec<u32>,
+    image_planner: Option<Arc<ImagePlanner>>,
 }
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
 /// `tokenizer.json`'s added tokens (DeepSeek-V4 family).
-pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>", "]<]image[>["];
+pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>"];
 
 /// Ids that follow each image placeholder in a chat's routing ids (see
 /// [`tag_images`]): [`MEDIA_TAG_MARK`], then two from the image's identity.
@@ -101,18 +103,31 @@ pub const MEDIA_TAG_LEN: usize = 3;
 pub const MEDIA_TAG_MARK: u32 = u32::MAX;
 
 /// Routing-only ids for a chat with images: after each placeholder in `ids`,
-/// [`MEDIA_TAG_LEN`] ids derived from the image's source (`images`, in
-/// placeholder order), so chats whose text is the same but whose images differ
-/// hash differently from their first image on, as they do in the engine, whose
-/// cache keys carry each image's own hash. Nothing before the first image
-/// changes, so the prefix KV events can confirm is hashed as the engine hashes
-/// it. These ids never reach an engine nor a token count: a chat with media is
-/// ineligible for `input_ids` forwarding, and counts use the untagged ids.
+/// [`MEDIA_TAG_LEN`] ids derived from the image's content (`images`, its
+/// sources in placeholder order), so chats whose text is the same but whose
+/// images differ hash differently from their first image on, as they do in the
+/// engine, whose cache keys carry each image's own hash. Nothing before the
+/// first image changes, so the prefix KV events can confirm is hashed as the
+/// engine hashes it. These ids never reach an engine: a chat whose images the
+/// router expands forwards its untagged ids, and any other chat with media is
+/// ineligible for `input_ids` forwarding.
 pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String]) -> Vec<u32> {
     tag_media(
         ids,
         placeholders,
         images.iter().map(|source| media_tag(source)),
+    )
+}
+
+pub(crate) fn tag_planned_images(
+    ids: Vec<u32>,
+    placeholders: &[u32],
+    images: &[sglang_processor::mm_plan::PlannedImage],
+) -> Vec<u32> {
+    tag_media(
+        ids,
+        placeholders,
+        images.iter().map(|image| digest_tag(&image.digest)),
     )
 }
 
@@ -137,11 +152,11 @@ fn tag_media(
     tagged
 }
 
-/// An image's identity tag: [`MEDIA_TAG_MARK`], then the leading bytes of its
-/// source's SHA-256, as a URL or data URL is the identity the engine's own
-/// image hash follows.
+/// An image's identity tag: [`MEDIA_TAG_MARK`], then the leading bytes of the
+/// BLAKE3 digest of its content: the decoded bytes of a base64 data URL, else
+/// the source itself.
 fn media_tag(source: &str) -> [u32; MEDIA_TAG_LEN] {
-    let decoded = chat_formatter::decode_data_url(source);
+    let decoded = sglang_processor::mm_plan::decode_data_url(source);
     content_tag(decoded.as_deref().unwrap_or(source.as_bytes()))
 }
 
@@ -173,6 +188,47 @@ fn media_token_ids(tokenizer_json: &serde_json::Value) -> Vec<u32> {
         })
         .filter_map(|token| token["id"].as_u64().and_then(|id| u32::try_from(id).ok()))
         .collect()
+}
+
+fn load_image_planner(
+    model_id: &str,
+    files: &adapter::ModelFiles,
+    tokenizer: &Tokenizer,
+) -> Option<Arc<ImagePlanner>> {
+    let mut unreadable = None;
+    let configs = ModelConfigs::read(|file| {
+        files.json(file).unwrap_or_else(|e| {
+            unreadable.get_or_insert(e);
+            None
+        })
+    });
+    let family = ImageFamily::detect(&configs.config)?.name();
+    if let Some(e) = unreadable {
+        tracing::warn!(model = %model_id, family, error = %format!("{e:#}"),
+            "cannot read the model's processor config; chat images go to the engines as sent");
+        return None;
+    }
+    let token_id = |token: &str| tokenizer.token_to_id(token).ok().flatten();
+    match ImagePlanner::from_model_files(&configs, &token_id) {
+        Ok(Some(planner)) => {
+            tracing::info!(model = %model_id, family, spec = ?planner.spec(),
+                "chat images are expanded by the router from the model files while every \
+                 worker of the model reports router_image_expansion");
+            Some(Arc::new(planner))
+        }
+        Ok(None) => {
+            tracing::info!(model = %model_id, family,
+                "the router does not expand this model's chat images; they go to the engines \
+                 as sent");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(model = %model_id, family, error = %e,
+                "cannot build the image planner from the model files; chat images go to the \
+                 engines as sent");
+            None
+        }
+    }
 }
 
 /// `get_context_length` over the model's text config.
@@ -259,6 +315,7 @@ impl TokenizerRegistry {
             // Read from the chat formatter below.
             ..ChatModel::default()
         };
+        me.image_planner = load_image_planner(&m.id, &files, &t);
         me.inner.insert(m.id.clone(), t);
         me.stats = stats;
         me.prompt_affixes = adapter::prompt_affixes(tokenizer_path, &files)
@@ -268,11 +325,19 @@ impl TokenizerRegistry {
                      /v1/classify forward text")
             })
             .ok();
+        let image_token = me
+            .image_planner
+            .as_ref()
+            .and_then(|planner| u32::try_from(planner.image_token_id()).ok());
+        if let Some(id) = image_token.filter(|id| !me.media_token_ids.contains(id)) {
+            me.media_token_ids.push(id);
+        }
         match ChatFormatter::load_from(&m.id, &files) {
             Ok(Some(formatter)) => {
                 let mut formatter = formatter
                     .with_defaults(&m.default_chat_template_kwargs)
-                    .with_prompt_affixes(me.prompt_affixes.as_ref());
+                    .with_prompt_affixes(me.prompt_affixes.as_ref())
+                    .with_image_token(image_token);
                 // The processor encodes DeepSeek prompts with HF `tokenizers`. The
                 // router's tokenizer beats it only with the L1 cache (a new turn
                 // re-encodes only its new segments) or fastokens; HF without L1
@@ -337,10 +402,16 @@ impl TokenizerRegistry {
         &self.chat_model
     }
 
-    /// Ids of the image placeholder tokens a rendered chat can carry (empty when
-    /// the tokenizer declares none).
+    /// Ids of the image placeholder tokens a rendered chat can carry: those the
+    /// tokenizer declares and the image planner's (empty when there are none).
     pub fn media_token_ids(&self) -> &[u32] {
         &self.media_token_ids
+    }
+
+    pub fn image_planner(&self, model_id: &str) -> Option<Arc<ImagePlanner>> {
+        self.image_planner
+            .clone()
+            .filter(|_| self.formatters.contains_key(model_id))
     }
 
     pub fn stats(&self) -> &stats::TokenizerStats {
@@ -384,6 +455,15 @@ impl TokenizerRegistry {
         self.formatters.contains_key(model_id)
     }
 
+    pub fn remote_image_inlining(
+        &self,
+        model_id: &str,
+    ) -> Option<sglang_processor::RemoteImageInlining> {
+        self.formatters
+            .get(model_id)
+            .map(|entry| entry.formatter.remote_image_inlining())
+    }
+
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).
     pub fn is_minimax_m31(&self, model_id: &str) -> bool {
         self.formatters
@@ -416,12 +496,10 @@ impl TokenizerRegistry {
         &self,
         model_id: &str,
         request: &serde_json::Value,
-        planner: &sglang_processor::mm_plan::ImagePlanner,
-    ) -> Option<chat_formatter::ImageChatIds> {
+        planner: &ImagePlanner,
+    ) -> Option<sglang_processor::mm_plan::ImageChat> {
+        sglang_processor::mm_plan::check_image_chat(request).ok()?;
         let entry = Arc::clone(&*self.formatters.get(model_id)?);
-        if !entry.formatter.expands_images(request) {
-            return None;
-        }
         let tokenizer = self.get(model_id)?;
         crate::off_worker::run(|| {
             entry
@@ -486,6 +564,39 @@ impl TokenizerRegistry {
             .expect("test tokenizer_config has a chat_template");
         self.attach_chat_formatter_for_test(model_id, formatter);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn minimax_model_dir(dir: &std::path::Path, architecture: &str) -> String {
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
+    for (id, content) in (257..).zip(["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["])
+    {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": id, "content": content, "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+    }
+    let tok = dir.join("tokenizer.json");
+    std::fs::write(&tok, tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({"model_type": "minimax_m3_vl", "architectures": [architecture]})
+            .to_string(),
+    )
+    .unwrap();
+    let template = "{% for m in messages %}{% if m.content is string %}{{ m.content }}\
+        {% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+        {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": template }).to_string(),
+    )
+    .unwrap();
+    tok.to_str().unwrap().to_owned()
 }
 
 #[cfg(test)]
@@ -880,18 +991,43 @@ mod tests {
     }
 
     #[test]
-    fn minimax_image_placeholder_is_a_media_token() {
-        let json = serde_json::json!({"added_tokens": [
-            {"id": 200_024, "content": "]<]start of image[>["},
-            {"id": 200_025, "content": "]<]image[>["}
-        ]});
-        let placeholders = media_token_ids(&json);
-        assert_eq!(placeholders, [200_025]);
-        let images = ["a".to_string()];
-        let tagged = tag_images(vec![1, 200_025, 2], &placeholders, &images);
-        assert_eq!(&tagged[..2], &[1, 200_025]);
-        assert_eq!(tagged[2..2 + MEDIA_TAG_LEN], media_tag("a"));
-        assert_eq!(tagged[2 + MEDIA_TAG_LEN..], [2]);
+    fn the_image_planner_and_its_token_load_with_the_model_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg();
+        cfg.model.tokenizer_path = Some(minimax_model_dir(
+            dir.path(),
+            "MiniMaxM3SparseForConditionalGeneration",
+        ));
+        let reg = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        let planner = reg.image_planner(&cfg.model.id).unwrap();
+        assert_eq!(
+            planner.spec(),
+            &sglang_processor::mm_plan::ImagePlanSpec::MinimaxM31(
+                sglang_processor::mm_plan::MinimaxM31ImageSpec {
+                    image_token_id: 257,
+                    image_start_token_id: 258,
+                    image_end_token_id: 259,
+                    patch_size: 14,
+                    merge_size: 2,
+                }
+            )
+        );
+        assert_eq!(reg.media_token_ids(), [257]);
+        assert!(reg.image_planner("other-model").is_none());
+        let image = "data:image/png;base64,aGVsbG8=";
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": image}}
+        ]}]});
+        let routed = reg.encode_chat_for_routing(&cfg.model.id, &chat).unwrap();
+        let at = routed.iter().position(|&id| id == 257).unwrap();
+        assert_eq!(routed[at + 1..at + 1 + MEDIA_TAG_LEN], media_tag(image));
+
+        let dir = tempfile::tempdir().unwrap();
+        cfg.model.tokenizer_path = Some(minimax_model_dir(dir.path(), "MiniMaxText01ForCausalLM"));
+        let reg = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        assert!(reg.image_planner(&cfg.model.id).is_none());
+        assert!(reg.media_token_ids().is_empty());
     }
 
     #[test]

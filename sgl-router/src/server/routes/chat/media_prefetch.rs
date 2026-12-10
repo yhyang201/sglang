@@ -8,6 +8,7 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::Url;
 use serde_json::Value;
 use sglang_processor::mm_plan::{is_public_address, MediaFetchLimits};
+use sglang_processor::RemoteImageInlining;
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
@@ -22,15 +23,21 @@ const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 pub(super) async fn inline_remote_images(ctx: &AppContext, body: Bytes) -> Bytes {
     let model = ModelId(ctx.config.model.id.clone());
-    if !ctx.preprocessor.tokenizers().has_chat_formatter(&model.0)
-        || super::model_media_plan(ctx, &model).is_none()
+    let Some(inlining) = ctx
+        .preprocessor
+        .tokenizers()
+        .remote_image_inlining(&model.0)
+    else {
+        return body;
+    };
+    if super::model_image_planner(ctx, &model).is_none()
         || !off_worker::run_for_body(body.len(), || mentions_remote_image(&body))
     {
         return body;
     }
-    match inline(&body, &MediaFetchLimits::default()).await {
+    match inline(&body, &MediaFetchLimits::default(), inlining).await {
         Ok(inlined) => {
-            tracing::info!(
+            tracing::debug!(
                 images = inlined.images,
                 distinct = inlined.distinct,
                 bytes = inlined.bytes,
@@ -39,11 +46,22 @@ pub(super) async fn inline_remote_images(ctx: &AppContext, body: Bytes) -> Bytes
             );
             inlined.body
         }
-        Err(reason) => {
+        Err(reason) if leaves_images_remote(reason) => {
             tracing::info!(reason, "mm_prefetch skipped");
             body
         }
+        Err(reason) => {
+            tracing::debug!(reason, "mm_prefetch skipped");
+            body
+        }
     }
+}
+
+fn leaves_images_remote(reason: &str) -> bool {
+    !matches!(
+        reason,
+        "invalid_json" | "no_messages" | "ineligible_part" | "ineligible_url" | "no_remote_image"
+    )
 }
 
 struct Inlined {
@@ -137,12 +155,19 @@ fn mentions_remote_image(body: &[u8]) -> bool {
     contains(body, b"image_url") && (contains(body, b"http:") || contains(body, b"https:"))
 }
 
-async fn inline(body: &Bytes, limits: &MediaFetchLimits) -> Result<Inlined, &'static str> {
+async fn inline(
+    body: &Bytes,
+    limits: &MediaFetchLimits,
+    inlining: RemoteImageInlining,
+) -> Result<Inlined, &'static str> {
     let (mut value, remote) = off_worker::run_for_body(body.len(), || {
         let value: Value = serde_json::from_slice(body).map_err(|_| "invalid_json")?;
         let remote = remote_image_urls(&value, limits.max_images)?;
         Ok::<_, &'static str>((value, remote))
     })?;
+    if !remote.iter().all(|url| inlining.allows_url(url)) {
+        return Err("url_not_inlinable");
+    }
     let mut seen = HashSet::new();
     let distinct: Vec<&str> = remote
         .iter()
@@ -164,6 +189,12 @@ async fn inline(body: &Bytes, limits: &MediaFetchLimits) -> Result<Inlined, &'st
         .await
         .map_err(|_| "total_timeout")??;
     let fetch_ms = started.elapsed().as_millis() as u64;
+    if !fetched
+        .iter()
+        .all(|image| inlining.allows_mime(&image.mime))
+    {
+        return Err("mime_not_inlinable");
+    }
     let sizes: HashMap<&str, u64> = distinct
         .iter()
         .copied()
@@ -479,6 +510,34 @@ mod tests {
                 {"role": "user", "content": parts}
             ]
         })
+    }
+
+    fn deepseek_recipe() -> RemoteImageInlining {
+        sglang_processor::ChatFormatter::deepseek_v4(true, None)
+            .unwrap()
+            .remote_image_inlining()
+    }
+
+    #[test]
+    fn deepseek_recipe_inlines_only_what_it_accepts() {
+        let recipe = deepseek_recipe();
+        let jpeg = mime_from_content_type(Some("Image/JPEG; q=1")).unwrap();
+        assert!(recipe.allows_mime(&jpeg));
+        assert!(recipe.allows_mime(sniff_mime(b"RIFF\x24\0\0\0WEBPVP8 ")));
+        assert!(!recipe.allows_mime(sniff_mime(b"BM\x36\0\0\0")));
+        assert!(RemoteImageInlining::default().allows_mime(sniff_mime(b"BM\x36\0\0\0")));
+    }
+
+    #[tokio::test]
+    async fn deepseek_recipe_skips_an_overlong_url_before_fetching() {
+        let long = format!("https://example.com/{}", "a".repeat(8200));
+        let body = Bytes::from(chat(vec![image(&long)]).to_string());
+        assert_eq!(
+            inline(&body, &MediaFetchLimits::default(), deepseek_recipe())
+                .await
+                .err(),
+            Some("url_not_inlinable")
+        );
     }
 
     #[test]

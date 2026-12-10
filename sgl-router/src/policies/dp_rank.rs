@@ -154,9 +154,7 @@ mod tests {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
-            media_plan: None,
-            decode_radix_cache: None,
-            hisparse: None,
+            router_image_expansion: false,
         };
         Worker::with_cb_config(spec, None, profile)
     }

@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
-use sglang_processor::mm_plan::ImagePlanner;
 use sglang_processor::openai::OpenAiSettings;
 use tracing::warn;
 use url::Url;
@@ -88,40 +87,7 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
-    pub media_plan: Option<MediaPlan>,
-    pub decode_radix_cache: Option<bool>,
-    pub hisparse: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MediaPlan {
-    pub image: ImagePlanner,
-    pub decode_needs_media: bool,
-}
-
-fn decode_needs_media_default() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct MediaPlanBody {
-    image: serde_json::Value,
-    #[serde(default = "decode_needs_media_default")]
-    decode_needs_media: bool,
-}
-
-impl MediaPlan {
-    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
-        if value.is_null() {
-            return None;
-        }
-        let body = MediaPlanBody::deserialize(value).ok()?;
-        let image = ImagePlanner::from_json(&body.image).ok()?;
-        Some(Self {
-            image,
-            decode_needs_media: body.decode_needs_media,
-        })
-    }
+    pub router_image_expansion: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -210,18 +176,6 @@ impl WorkerIntrospector {
         // record, kept as the fallback for workers that predate the field
         // there. An empty string is the same as absent on either.
         let non_empty = |name: String| Some(name).filter(|name| !name.is_empty());
-        let media_plan = model_info
-            .as_ref()
-            .and_then(|body| body.media_plan.as_ref())
-            .and_then(|plan| {
-                let parsed = MediaPlan::from_json(plan);
-                if parsed.is_none() && !plan.is_null() {
-                    warn!(worker_url = %worker_url,
-                        "introspect: /model_info media_plan is not one the router can plan; \
-                         images go to the engine as sent");
-                }
-                parsed
-            });
         let served_model_name = model_info
             .and_then(|body| body.served_model_name)
             .and_then(non_empty)
@@ -267,9 +221,7 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
-            media_plan,
-            decode_radix_cache: parsed.disaggregation_decode_enable_radix_cache,
-            hisparse: parsed.enable_hisparse,
+            router_image_expansion: parsed.router_image_expansion,
         }
     }
 
@@ -441,8 +393,6 @@ pub(crate) fn resolve_event_config(
 struct ModelInfoBody {
     #[serde(default)]
     served_model_name: Option<String>,
-    #[serde(default)]
-    media_plan: Option<serde_json::Value>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -504,9 +454,7 @@ struct ServerInfoBody {
     #[serde(default)]
     prefill_answers_alone: bool,
     #[serde(default)]
-    disaggregation_decode_enable_radix_cache: Option<bool>,
-    #[serde(default)]
-    enable_hisparse: Option<bool>,
+    router_image_expansion: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -971,110 +919,24 @@ mod tests {
         }
     }
 
-    fn published_media_plan() -> Value {
-        json!({
-            "image": {
-                "family": "minimax_m31",
-                "image_token_id": 200025,
-                "image_start_token_id": 200024,
-                "image_end_token_id": 200026,
-                "patch_size": 14,
-                "merge_size": 2,
-                "default_long_side": 2016
-            },
-            "decode_needs_media": false
-        })
-    }
-
     #[tokio::test]
-    async fn fetch_reads_the_media_plan() {
-        let mut no_decode_flag = published_media_plan();
-        no_decode_flag
-            .as_object_mut()
-            .unwrap()
-            .remove("decode_needs_media");
-        let mut unknown_family = published_media_plan();
-        unknown_family["image"]["family"] = json!("kimi_k3");
-        let mut server_max_pixels = published_media_plan();
-        server_max_pixels["image"]["max_pixels"] = json!(1_003_520);
-        let glm = json!({
-            "image": {
-                "family": "glm5_next",
-                "image_token_id": 154854,
-                "video_token_id": 154855,
-                "patch_size": 14,
-                "merge_size": 2,
-                "temporal_patch_size": 2,
-                "patch_expand_factor": 1,
-                "min_image_tokens": 16,
-                "max_image_tokens": 8000
-            },
-            "decode_needs_media": false
-        });
-        let qwen = json!({
-            "image": {
-                "family": "qwen_vl",
-                "image_token_id": 248056,
-                "patch_size": 16,
-                "merge_size": 2,
-                "temporal_patch_size": 2,
-                "min_pixels": 65536,
-                "max_pixels": 16777216,
-                "image_mean": [0.5, 0.5, 0.5],
-                "image_std": [0.5, 0.5, 0.5],
-                "resample": "aten_u8"
-            },
-            "decode_needs_media": true
-        });
-        let mut qwen_video = qwen.clone();
-        qwen_video["image"]["video"] = json!({});
-        for (plan, want) in [
-            (published_media_plan(), Some(false)),
-            (glm, Some(false)),
-            (qwen, Some(true)),
-            (qwen_video, None),
-            (no_decode_flag, Some(true)),
-            (unknown_family, None),
-            (server_max_pixels, None),
-            (json!({"decode_needs_media": false}), None),
-            (json!(null), None),
-        ] {
-            let (url, _shutdown) = spawn_fake_worker_with_model_info(
-                json!({}),
-                Some(json!({"served_model_name": "m", "media_plan": plan.clone()})),
-            )
-            .await;
-            let info = fast_introspector().fetch(&url).await;
-            assert_eq!(info.served_model_name.as_deref(), Some("m"), "{plan}");
-            assert_eq!(
-                info.media_plan.map(|plan| plan.decode_needs_media),
-                want,
-                "{plan}"
-            );
-        }
-        let (url, _shutdown) =
-            spawn_fake_worker_with_model_info(json!({}), Some(json!({"served_model_name": "m"})))
-                .await;
-        assert!(fast_introspector().fetch(&url).await.media_plan.is_none());
-    }
-
-    #[tokio::test]
-    async fn fetch_reads_the_decode_settings_that_reuse_raw_ids() {
+    async fn fetch_reads_router_image_expansion() {
         for (body, want) in [
-            (
-                json!({"disaggregation_decode_enable_radix_cache": false, "enable_hisparse": false}),
-                (Some(false), Some(false)),
-            ),
-            (
-                json!({"disaggregation_decode_enable_radix_cache": true, "enable_hisparse": true}),
-                (Some(true), Some(true)),
-            ),
-            (json!({}), (None, None)),
+            (json!({"router_image_expansion": true}), true),
+            (json!({"router_image_expansion": false}), false),
+            (json!({"router_image_expansion": "yes"}), false),
+            (json!({}), false),
         ] {
-            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
             let info = fast_introspector().fetch(&url).await;
-            assert_eq!((info.decode_radix_cache, info.hisparse), want);
+            assert_eq!(info.router_image_expansion, want, "{body}");
         }
+        let (url, _shutdown) = spawn_fake_worker_with_model_info(
+            json!({}),
+            Some(json!({"served_model_name": "m", "router_image_expansion": true})),
+        )
+        .await;
+        assert!(!fast_introspector().fetch(&url).await.router_image_expansion);
     }
 
     #[tokio::test]

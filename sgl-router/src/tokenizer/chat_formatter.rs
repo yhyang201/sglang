@@ -11,10 +11,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::{Context, Result};
-use base64::Engine as _;
 use dynamo_renderer::{
     deepseek_formatter_for, kimi_k3_formatter_for, may_be_fix_tool_schema, ChatTemplate,
     ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter, RenderedPrompt,
@@ -22,8 +20,9 @@ use dynamo_renderer::{
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use minijinja::Value;
 use serde_json::Value as JsonValue;
-use sglang_processor::mm_plan::{ImageInput, ImageOptions, ImagePlanner, PlannedRequest};
+use sglang_processor::mm_plan::{ImageChat, ImagePlanner};
 use sglang_processor::ChatFormatter as ProcessorFormatter;
+use sglang_processor::{ProcessorError, RemoteImageInlining, TextTokenizer};
 
 pub type ChatTemplateKwargs = HashMap<String, JsonValue>;
 
@@ -60,96 +59,52 @@ pub struct ChatFormatter {
     /// DeepSeek-V4 / V4.1 prompts encode with the router's tokenizer; see
     /// [`Self::with_router_tokenizer`].
     router_encodes_segments: bool,
+    image_token: Option<u32>,
 }
 
-pub struct ImageChatIds {
-    pub routing_ids: Vec<u32>,
-    pub prompt_ids: Vec<u32>,
-    pub expanded_ids: Option<Vec<u32>>,
+struct RouterTokenizer<'a> {
+    formatter: &'a ChatFormatter,
+    tokenizer: &'a Tokenizer,
 }
 
-pub fn is_inline_image_part(part: &JsonValue) -> bool {
-    let (Some(fields), Some(image)) = (part.as_object(), part["image_url"].as_object()) else {
-        return false;
-    };
-    part["type"] == "image_url"
-        && fields.len() == 2
-        && image.len() == 1
-        && image
-            .get("url")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|url| url.starts_with("data:"))
+fn tokenize_error(error: anyhow::Error) -> ProcessorError {
+    ProcessorError::Tokenize(format!("{error:#}"))
 }
 
-fn only_inline_images(request: &JsonValue) -> bool {
-    let plain = |message: &JsonValue| match &message["content"] {
-        JsonValue::Array(parts) => parts
-            .iter()
-            .all(|part| part["type"] == "text" || is_inline_image_part(part)),
-        _ => true,
-    };
-    request["messages"]
-        .as_array()
-        .is_some_and(|messages| messages.iter().all(plain))
+fn signed_ids(ids: Vec<u32>) -> Result<Vec<i32>, ProcessorError> {
+    ids.into_iter()
+        .map(|id| i32::try_from(id).map_err(|_| ProcessorError::Tokenize(format!("token id {id}"))))
+        .collect()
 }
 
-pub(super) fn decode_data_url(source: &str) -> Option<Vec<u8>> {
-    let (header, payload) = source.strip_prefix("data:")?.split_once(',')?;
-    if !header.ends_with(";base64") {
-        return None;
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .ok()
-}
-
-fn plan_images(
-    planner: &ImagePlanner,
-    request: &JsonValue,
-    ids: &[u32],
-    images: &[&[u8]],
-    decode_us: u64,
-) -> Option<PlannedRequest> {
-    let rid = request["rid"].as_str().unwrap_or("-");
-    let inputs: Vec<ImageInput<'_>> = images
-        .iter()
-        .map(|&bytes| ImageInput {
-            bytes,
-            options: ImageOptions::default(),
+impl TextTokenizer for RouterTokenizer<'_> {
+    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, ProcessorError> {
+        let ids = super::adapter::encode(self.tokenizer, text).map_err(tokenize_error)?;
+        signed_ids(match &self.formatter.prompt_affixes {
+            Some(affixes) if add_special_tokens => {
+                [affixes.prefix.as_slice(), &ids, &affixes.suffix].concat()
+            }
+            _ => ids,
         })
-        .collect();
-    let Ok(placeholder_ids) = ids
-        .iter()
-        .map(|&id| i32::try_from(id))
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        tracing::info!(rid, "mm_expand failed: a prompt id exceeds i32");
-        return None;
-    };
-    let plan_started = Instant::now();
-    match planner.plan_request(&placeholder_ids, &inputs) {
-        Ok(planned) => {
-            tracing::info!(
-                rid,
-                images = images.len(),
-                image_bytes = images.iter().map(|bytes| bytes.len()).sum::<usize>(),
-                placeholder_ids = ids.len(),
-                expanded_ids = planned.input_ids.len(),
-                image_tokens = planned
-                    .images
-                    .iter()
-                    .map(|image| image.plan.num_tokens)
-                    .sum::<u32>(),
-                decode_us,
-                plan_us = plan_started.elapsed().as_micros() as u64,
-                "mm_expand"
-            );
-            Some(planned)
+    }
+
+    fn encode_chat(
+        &self,
+        prompt: &[EncodeSegment<'_>],
+        continuation: &str,
+    ) -> Result<Vec<i32>, ProcessorError> {
+        let ids = match prompt {
+            [text] if text.allow_special => {
+                self.formatter
+                    .encode_prompt_parts(self.tokenizer, None, text.text, continuation)
+            }
+            segments => {
+                self.formatter
+                    .encode_prompt_parts(self.tokenizer, Some(segments), "", continuation)
+            }
         }
-        Err(error) => {
-            tracing::info!(rid, %error, "mm_expand failed");
-            None
-        }
+        .map_err(tokenize_error)?;
+        signed_ids(ids)
     }
 }
 
@@ -321,6 +276,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            image_token: None,
         }))
     }
 
@@ -339,6 +295,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            image_token: None,
         })
     }
 
@@ -387,6 +344,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            image_token: None,
         })
     }
 
@@ -435,6 +393,11 @@ impl ChatFormatter {
     /// request leaves unset, and a default `reasoning_effort` acts as the request's.
     pub fn with_defaults(mut self, defaults: &ChatTemplateKwargs) -> Self {
         self.worker_defaults = defaults.clone();
+        self
+    }
+
+    pub fn with_image_token(mut self, id: Option<u32>) -> Self {
+        self.image_token = id;
         self
     }
 
@@ -648,9 +611,10 @@ impl ChatFormatter {
         Ok((prompt, prefix))
     }
 
-    /// The chat's prompt ids as the engine renders them. A DeepSeek chat with
-    /// images renders with its image placeholders (the engine expands each from
-    /// the image's pixels), so these ids count the prompt without its images.
+    /// The chat's prompt ids as the engine renders them. A DeepSeek, GLM-5.3,
+    /// MiniMax-M3 or Qwen3.8 chat with images renders with its image placeholders
+    /// (the engine expands each from the image's pixels), so these ids count the
+    /// prompt without its images.
     pub fn encode(&self, tokenizer: &Tokenizer, request: &JsonValue) -> Result<Vec<u32>> {
         self.encode_rendered(tokenizer, request).map(|(ids, _)| ids)
     }
@@ -658,8 +622,10 @@ impl ChatFormatter {
     /// [`Self::encode`] for routing: a chat with images carries, after each
     /// placeholder, a tag of its image's identity (see [`super::tag_images`]),
     /// so the prompt up to the first image is the engine's and past it chats
-    /// with different images differ. Routing-only: a chat with media is never
-    /// eligible for input_ids forwarding, and token counts use [`Self::encode`].
+    /// with different images differ. Routing-only: a chat whose images the router
+    /// expands forwards the untagged ids of its [`ImageChat`], any other chat with
+    /// media is never eligible for input_ids forwarding, and token counts use
+    /// [`Self::encode`].
     pub fn encode_for_routing(
         &self,
         tokenizer: &Tokenizer,
@@ -669,11 +635,11 @@ impl ChatFormatter {
         if images.is_empty() {
             return Ok(ids);
         }
-        Ok(super::tag_images(
-            ids,
-            &media_placeholders(tokenizer),
-            &images,
-        ))
+        let mut placeholders = media_placeholders(tokenizer);
+        if let Some(id) = self.image_token.filter(|id| !placeholders.contains(id)) {
+            placeholders.push(id);
+        }
+        Ok(super::tag_images(ids, &placeholders, &images))
     }
 
     /// The chat's ids, with the sources of the images its placeholders stand for.
@@ -691,26 +657,29 @@ impl ChatFormatter {
                 let ids = self.encode_processor_segments(formatter, tokenizer, request)?;
                 return Ok((ids, Vec::new()));
             }
-            // DeepSeek renders once, images included: a text chat's ids are the text
-            // path's exactly, and a chat with images (which that path refuses) keeps
-            // its image placeholders. Video still fails here.
-            let encoded =
-                match formatter.encode_multimodal_request(request.clone(), &self.worker_defaults) {
-                    Some(Ok(encoded)) => Some(Ok((encoded.ids, encoded.images))),
-                    Some(Err(err)) => Some(Err(err)),
-                    None => formatter
-                        .encode_request(request.clone(), &self.worker_defaults)
-                        .map(|ids| ids.map(|ids| (ids, Vec::new()))),
-                };
+            // A chat with images renders once with its image placeholders: DeepSeek
+            // through recipe (a text chat's ids are the text path's exactly), GLM-5.3,
+            // MiniMax-M3 and Qwen3.8 through their templates. DeepSeek video still
+            // fails here.
+            let encoded = if text_only_chat(request) {
+                formatter
+                    .encode_request(request.clone(), &self.worker_defaults)
+                    .map(|ids| ids.map(|ids| (ids, Vec::new())).context("render chat"))
+            } else {
+                formatter
+                    .encode_chat_request_with_images(
+                        request,
+                        &self.worker_defaults,
+                        &self.text_tokenizer(tokenizer),
+                    )
+                    .map(|encoded| {
+                        encoded
+                            .map(|encoded| (encoded.ids, encoded.images))
+                            .context("render chat")
+                    })
+            };
             if let Some(encoded) = encoded {
-                return encoded.context("render chat");
-            }
-            if !text_only_chat(request) {
-                if let Ok((prompt, prefix, images)) =
-                    formatter.render_request_with_images(request.clone(), &self.worker_defaults)
-                {
-                    return Ok((self.encode_prompt(tokenizer, &prompt, &prefix)?, images));
-                }
+                return encoded;
             }
         }
         let (prompt, prefix) = self.render_parts(request)?;
@@ -723,10 +692,21 @@ impl ChatFormatter {
         prompt: &RenderedPrompt,
         prefix: &str,
     ) -> Result<Vec<u32>> {
-        let mut ids = match prompt.encode_segments() {
-            Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
-            None => super::adapter::encode(tokenizer, prompt.as_str())?,
+        let segments = prompt.encode_segments();
+        self.encode_prompt_parts(tokenizer, segments.as_deref(), prompt.as_str(), prefix)
+    }
+
+    fn encode_prompt_parts(
+        &self,
+        tokenizer: &Tokenizer,
+        segments: Option<&[EncodeSegment<'_>]>,
+        text: &str,
+        prefix: &str,
+    ) -> Result<Vec<u32>> {
+        let mut ids = match segments {
+            Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, segments)?,
+            Some(segments) => tokenizer.encode_segments(segments)?.token_ids().to_vec(),
+            None => super::adapter::encode(tokenizer, text)?,
         };
         if !prefix.is_empty() {
             // `_append_assistant_prefix_to_prompt_ids`: SGLang encodes the assistant
@@ -751,8 +731,11 @@ impl ChatFormatter {
         Ok(ids)
     }
 
-    pub fn expands_images(&self, request: &JsonValue) -> bool {
-        self.processor.is_some() && !text_only_chat(request) && only_inline_images(request)
+    fn text_tokenizer<'a>(&'a self, tokenizer: &'a Tokenizer) -> RouterTokenizer<'a> {
+        RouterTokenizer {
+            formatter: self,
+            tokenizer,
+        }
     }
 
     pub fn encode_image_chat(
@@ -760,54 +743,23 @@ impl ChatFormatter {
         tokenizer: &Tokenizer,
         request: &JsonValue,
         planner: &ImagePlanner,
-    ) -> Option<ImageChatIds> {
-        if !self.expands_images(request) {
-            return None;
-        }
-        let (ids, images) = self.encode_rendered(tokenizer, request).ok()?;
-        if ids.is_empty() || images.is_empty() {
-            return None;
-        }
-        let decode_started = Instant::now();
-        let decoded: Vec<Option<Vec<u8>>> = images
-            .iter()
-            .map(|source| decode_data_url(source))
-            .collect();
-        let decode_us = decode_started.elapsed().as_micros() as u64;
-        let contents: Vec<&[u8]> = images
-            .iter()
-            .zip(&decoded)
-            .map(|(source, bytes)| bytes.as_deref().unwrap_or(source.as_bytes()))
-            .collect();
-        let planned = decoded
-            .iter()
-            .all(Option::is_some)
-            .then(|| plan_images(planner, request, &ids, &contents, decode_us))
-            .flatten();
-        let digests = planned
-            .as_ref()
-            .map_or(&[][..], |planned| &planned.images[..]);
-        let tags = digests
-            .iter()
-            .map(|image| super::digest_tag(&image.digest))
-            .chain(
-                contents[digests.len().min(contents.len())..]
-                    .iter()
-                    .map(|content| super::content_tag(content)),
-            );
-        let routing_ids = super::tag_media(ids.clone(), &media_placeholders(tokenizer), tags);
-        Some(ImageChatIds {
-            routing_ids,
-            prompt_ids: ids,
-            expanded_ids: planned.and_then(|planned| {
-                planned
-                    .input_ids
-                    .into_iter()
-                    .map(|id| u32::try_from(id).ok())
-                    .collect()
-            }),
-        })
+    ) -> Option<ImageChat> {
+        let formatter = self.processor.as_ref()?;
+        Some(formatter.encode_image_chat_request(
+            request,
+            &self.worker_defaults,
+            &self.text_tokenizer(tokenizer),
+            planner,
+        ))
     }
+
+    pub fn remote_image_inlining(&self) -> RemoteImageInlining {
+        self.processor
+            .as_ref()
+            .map(ProcessorFormatter::remote_image_inlining)
+            .unwrap_or_default()
+    }
+
     /// Use `encode` for token ids to preserve continuation boundaries.
     pub fn render(&self, request: &JsonValue) -> Result<String> {
         let (prompt, prefix) = self.render_parts(request)?;
@@ -1073,6 +1025,11 @@ fn request_effort(request: &JsonValue) -> Option<JsonValue> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+    use sglang_processor::mm_plan::{
+        DynamoImageSpec, ExpandedImageChat, ImageChatDecline, ImagePlanSpec, ImageSizePolicy,
+        ModelConfigs,
+    };
 
     const SIMPLE_TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}<|{{ m['role'] }}|>\n{{ m['content'] }}<|end|>\n{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}";
 
@@ -1657,6 +1614,11 @@ mod tests {
         );
     }
 
+    fn dynamo_planner(spec: JsonValue) -> ImagePlanner {
+        let spec = DynamoImageSpec::new(ProcessorSpec::try_from(spec).unwrap()).unwrap();
+        ImagePlanner::new(ImagePlanSpec::Dynamo(spec), ImageSizePolicy::ExifOriented).unwrap()
+    }
+
     fn png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         bytes.extend(13u32.to_be_bytes());
@@ -1667,8 +1629,36 @@ mod tests {
         bytes
     }
 
+    fn unsigned(ids: &[i32]) -> Vec<u32> {
+        ids.iter().map(|&id| u32::try_from(id).unwrap()).collect()
+    }
+
+    fn expanded(
+        formatter: &ChatFormatter,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        planner: &ImagePlanner,
+    ) -> ExpandedImageChat {
+        match formatter.encode_image_chat(tokenizer, request, planner) {
+            Some(ImageChat::Expanded(chat)) => chat,
+            other => panic!("{request}: {other:?}"),
+        }
+    }
+
+    fn declined(
+        formatter: &ChatFormatter,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        planner: &ImagePlanner,
+    ) -> ImageChatDecline {
+        match formatter.encode_image_chat(tokenizer, request, planner) {
+            Some(ImageChat::Declined(decline, _)) => decline,
+            other => panic!("{request}: {other:?}"),
+        }
+    }
+
     #[test]
-    fn image_chat_expands_with_the_published_plan() {
+    fn image_chat_expands_with_the_model_files_plan() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg: JsonValue =
             serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
@@ -1692,15 +1682,14 @@ mod tests {
             id("]<]start of image[>["),
             id("]<]end of image[>["),
         );
-        let planner = ImagePlanner::from_json(&json!({
-            "family": "minimax_m31",
-            "image_token_id": image,
-            "image_start_token_id": start,
-            "image_end_token_id": end,
-            "patch_size": 14,
-            "merge_size": 2,
-            "default_long_side": 2016
-        }))
+        let planner = ImagePlanner::from_model_files(
+            &ModelConfigs {
+                config: json!({"architectures": ["MiniMaxM3SparseForConditionalGeneration"]}),
+                ..ModelConfigs::default()
+            },
+            &|token| tokenizer.token_to_id(token).ok().flatten(),
+        )
+        .unwrap()
         .unwrap();
         let template = "{% for m in messages %}{% if m.content is string %}{{ m.content }}\
             {% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
@@ -1725,13 +1714,11 @@ mod tests {
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &image_bytes)
         );
 
-        let encoded = formatter
-            .encode_image_chat(&tokenizer, &chat(inline.clone()), &planner)
-            .unwrap();
+        let encoded = expanded(&formatter, &tokenizer, &chat(inline.clone()), &planner);
         let prompt = [text("a"), vec![image], text("|")].concat();
-        assert_eq!(encoded.prompt_ids, prompt);
+        assert_eq!(unsigned(&encoded.prompt_ids), prompt);
         assert_eq!(
-            encoded.routing_ids,
+            super::super::tag_planned_images(prompt.clone(), &[image], &encoded.images),
             [
                 text("a"),
                 vec![image],
@@ -1741,7 +1728,7 @@ mod tests {
             .concat()
         );
         assert_eq!(
-            encoded.expanded_ids.unwrap(),
+            unsigned(&encoded.input_ids),
             [
                 text("a"),
                 vec![start],
@@ -1752,23 +1739,26 @@ mod tests {
             .concat()
         );
 
-        let unplannable = formatter
-            .encode_image_chat(
+        assert_eq!(
+            declined(
+                &formatter,
                 &tokenizer,
                 &chat("data:image/png;base64,AAAA".into()),
-                &planner,
-            )
-            .unwrap();
-        assert_eq!(unplannable.prompt_ids, prompt);
-        assert!(unplannable.expanded_ids.is_none());
+                &planner
+            ),
+            ImageChatDecline::Plan(ProcessorError::InvalidRequest(
+                "image header: unsupported image format".into()
+            ))
+        );
 
         let mut with_detail = chat(inline);
         with_detail["messages"][0]["content"][1]["image_url"]["detail"] = json!("high");
         for request in [chat("https://example.com/a.png".into()), with_detail] {
-            assert!(!formatter.expands_images(&request), "{request}");
-            assert!(formatter
-                .encode_image_chat(&tokenizer, &request, &planner)
-                .is_none());
+            assert_eq!(
+                declined(&formatter, &tokenizer, &request, &planner),
+                ImageChatDecline::UnsupportedContent,
+                "{request}"
+            );
         }
     }
 
@@ -1815,7 +1805,7 @@ mod tests {
     }
 
     #[test]
-    fn glm_image_chat_expands_with_the_published_plan() {
+    fn glm_image_chat_expands_with_its_plan() {
         let dir = tempfile::tempdir().unwrap();
         let (tokenizer, ids) = image_tokenizer(
             dir.path(),
@@ -1826,7 +1816,7 @@ mod tests {
                 "<|video|>",
             ],
         );
-        let planner = ImagePlanner::from_json(&json!({
+        let planner = dynamo_planner(json!({
             "family": "glm5_next",
             "image_token_id": ids[1],
             "video_token_id": ids[3],
@@ -1836,8 +1826,7 @@ mod tests {
             "patch_expand_factor": 1,
             "min_image_tokens": 16,
             "max_image_tokens": 8000
-        }))
-        .unwrap();
+        }));
         let template = concat!(
             "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
             "{%- for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}",
@@ -1854,22 +1843,37 @@ mod tests {
             {"type": "image_url", "image_url": {"url": inline_png(448, 448)}},
             {"type": "image_url", "image_url": {"url": inline_png(1344, 4773)}}
         ]}]));
-        let encoded = formatter
-            .encode_image_chat(&tokenizer, &chat, &planner)
-            .unwrap();
+        let encoded = expanded(&formatter, &tokenizer, &chat, &planner);
         let image = "<|begin_of_image|><|image|><|end_of_image|>";
         let prompt =
             super::super::adapter::encode(&tokenizer, &format!("<|user|>a{image}{image}")).unwrap();
-        assert_eq!(encoded.prompt_ids, prompt);
-        assert_eq!(encoded.routing_ids, prompt);
+        assert_eq!(unsigned(&encoded.prompt_ids), prompt);
         assert_eq!(
-            encoded.expanded_ids.unwrap(),
+            unsigned(&encoded.input_ids),
             expand(&prompt, ids[1], &[256, 7896])
+        );
+        let sizes: Vec<_> = encoded
+            .images
+            .iter()
+            .map(|image| (image.plan.size.width, image.plan.size.height))
+            .collect();
+        assert_eq!(sizes, [(448, 448), (1344, 4773)]);
+        let routing = super::super::tag_planned_images(prompt.clone(), &[ids[1]], &encoded.images);
+        assert_eq!(
+            routing.len(),
+            prompt.len() + 2 * super::super::MEDIA_TAG_LEN
+        );
+        assert_eq!(
+            routing,
+            formatter
+                .with_image_token(Some(ids[1]))
+                .encode_for_routing(&tokenizer, &chat)
+                .unwrap()
         );
     }
 
     #[test]
-    fn qwen_image_chat_expands_with_the_published_plan() {
+    fn qwen_image_chat_expands_with_its_plan() {
         let dir = tempfile::tempdir().unwrap();
         let (tokenizer, ids) = image_tokenizer(
             dir.path(),
@@ -1881,7 +1885,7 @@ mod tests {
                 "<|im_end|>",
             ],
         );
-        let planner = ImagePlanner::from_json(&json!({
+        let planner = dynamo_planner(json!({
             "family": "qwen_vl",
             "image_token_id": ids[1],
             "patch_size": 16,
@@ -1892,8 +1896,7 @@ mod tests {
             "image_mean": [0.5, 0.5, 0.5],
             "image_std": [0.5, 0.5, 0.5],
             "resample": "aten_u8"
-        }))
-        .unwrap();
+        }));
         let template = concat!(
             "{#- <function= <parameter= preserve_thinking Reasoning effort is set to -#}",
             "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
@@ -1912,9 +1915,7 @@ mod tests {
             {"role": "assistant", "content": "b"},
             {"role": "user", "content": [image_part(inline_png(1359, 671))]}
         ]));
-        let encoded = formatter
-            .encode_image_chat(&tokenizer, &chat, &planner)
-            .unwrap();
+        let encoded = expanded(&formatter, &tokenizer, &chat, &planner);
         let image = "<|vision_start|><|image_pad|><|vision_end|>";
         let prompt = super::super::adapter::encode(
             &tokenizer,
@@ -1924,24 +1925,93 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(encoded.prompt_ids, prompt);
+        assert_eq!(unsigned(&encoded.prompt_ids), prompt);
         assert_eq!(
-            encoded.expanded_ids.unwrap(),
+            unsigned(&encoded.input_ids),
             expand(&prompt, ids[1], &[768, 882])
         );
 
         let tall = request(json!([{"role": "user", "content": [image_part(inline_png(201, 1))]}]));
-        let refused = formatter
-            .encode_image_chat(&tokenizer, &tall, &planner)
-            .unwrap();
-        assert!(refused.expanded_ids.is_none());
+        assert!(matches!(
+            declined(&formatter, &tokenizer, &tall, &planner),
+            ImageChatDecline::Plan(_)
+        ));
         let video = request(json!([{"role": "user", "content": [
             image_part(inline_png(448, 448)),
             {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}
         ]}]));
-        assert!(formatter
-            .encode_image_chat(&tokenizer, &video, &planner)
-            .is_none());
+        assert_eq!(
+            declined(&formatter, &tokenizer, &video, &planner),
+            ImageChatDecline::UnsupportedContent
+        );
+    }
+
+    #[test]
+    fn deepseek_image_chat_expands_with_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tokenizer, ids) = image_tokenizer(dir.path(), &["<｜deepseek_image｜>"]);
+        let image = ids[0];
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"deepseek_v41","architectures":["DeepseekV4ForCausalLM"]}"#,
+        )
+        .unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let formatter = ChatFormatter::load("m", path.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let planner = dynamo_planner(json!({
+            "family": "deepseek_v41",
+            "image_token_id": image,
+            "vision_patch_size": 14,
+            "vision_downsample_ratio": 3,
+            "vision_min_pixels": 295936,
+            "vision_max_n_token": 1024,
+            "vision_max_wh_ratio": null
+        }));
+        let image_part = |url: String| json!({"type": "image_url", "image_url": {"url": url}});
+        let chat = |second: String| {
+            request(json!([
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "compare"},
+                    image_part(inline_png(448, 448)),
+                    image_part(second)
+                ]}
+            ]))
+        };
+        let two = chat(inline_png(1344, 669));
+        let encoded = expanded(&formatter, &tokenizer, &two, &planner);
+        let prompt = formatter.encode(&tokenizer, &two).unwrap();
+        assert_eq!(prompt.iter().filter(|&&id| id == image).count(), 2);
+        assert_eq!(unsigned(&encoded.prompt_ids), prompt);
+        assert_eq!(
+            super::super::tag_planned_images(prompt.clone(), &[image], &encoded.images),
+            formatter.encode_for_routing(&tokenizer, &two).unwrap()
+        );
+        assert_eq!(
+            unsigned(&encoded.input_ids),
+            expand(&prompt, image, &[184, 530])
+        );
+
+        let narrow = chat(inline_png(1, 65535));
+        assert!(matches!(
+            declined(&formatter, &tokenizer, &narrow, &planner),
+            ImageChatDecline::Plan(_)
+        ));
+
+        let mut file = chat(inline_png(1344, 669));
+        file["messages"][1]["content"][2] =
+            json!({"type": "file", "file": {"file_data": inline_png(1344, 669)}});
+        let mut detail = chat(inline_png(1344, 669));
+        detail["messages"][1]["content"][2]["image_url"]["detail"] = json!("high");
+        for request in [file, detail] {
+            assert_eq!(
+                declined(&formatter, &tokenizer, &request, &planner),
+                ImageChatDecline::UnsupportedContent,
+                "{request}"
+            );
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
 use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::workers::{MediaPlan, Worker};
+use crate::workers::Worker;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
@@ -36,6 +36,7 @@ use preparation::{
     COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
 };
 use sglang_api_types::api::v1::{token_ids_or_list, GenerateRequest, TokenIds, TokenIdsOrList};
+use sglang_processor::mm_plan::ImagePlanner;
 use sglang_processor::openai::OpenAiSettings;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -291,12 +292,12 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
-            let media_plan = matches!(endpoint, Endpoint::Chat)
-                .then(|| model_media_plan(ctx, &model))
+            let image_planner = matches!(endpoint, Endpoint::Chat)
+                .then(|| model_image_planner(ctx, &model))
                 .flatten();
             ctx.preprocessor.openai(
                 model_openai_settings(ctx, &model).as_deref(),
-                media_plan.as_deref(),
+                image_planner.as_deref(),
                 path,
                 model,
                 fields,
@@ -834,13 +835,13 @@ fn parse_optional_positive_f64_header(
     Ok(Some(parsed))
 }
 
-fn model_media_plan(ctx: &AppContext, model: &ModelId) -> Option<Arc<MediaPlan>> {
-    let workers = ctx.registry.workers_for(model);
-    let first = Arc::clone(workers.first()?.media_plan()?);
-    workers
-        .iter()
-        .all(|w| w.media_plan() == Some(&first))
-        .then_some(first)
+fn model_image_planner(ctx: &AppContext, model: &ModelId) -> Option<Arc<ImagePlanner>> {
+    let planner = ctx.preprocessor.tokenizers().image_planner(&model.0)?;
+    workers_expand_images(&ctx.registry.workers_for(model)).then_some(planner)
+}
+
+fn workers_expand_images(workers: &[Arc<Worker>]) -> bool {
+    !workers.is_empty() && workers.iter().all(|w| w.router_image_expansion())
 }
 
 /// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
@@ -863,53 +864,79 @@ mod tests {
     use crate::tokenizer::TokenizerRegistry;
     use std::time::Duration;
 
+    fn image_worker(
+        i: usize,
+        mode: WorkerMode,
+        expands: bool,
+    ) -> (crate::discovery::WorkerSpec, crate::workers::EngineProfile) {
+        let spec = crate::discovery::WorkerSpec {
+            id: WorkerId(format!("w{i}")),
+            url: format!("http://w{i}:30000"),
+            mode,
+            model_ids: vec![ModelId("stub-model".into())],
+            ..Default::default()
+        };
+        let profile = crate::workers::EngineProfile {
+            router_image_expansion: expands,
+            ..crate::workers::EngineProfile::from(crate::workers::WireProtocol::default())
+        };
+        (spec, profile)
+    }
+
     #[test]
-    fn media_plan_needs_every_worker_to_agree() {
-        use crate::discovery::{WorkerMode, WorkerSpec};
-        use crate::workers::{EngineProfile, WireProtocol};
-        let plan = |decode_needs_media: bool| {
-            MediaPlan::from_json(&serde_json::json!({
-                "image": {
-                    "family": "minimax_m31",
-                    "image_token_id": 200025,
-                    "image_start_token_id": 200024,
-                    "image_end_token_id": 200026,
-                    "patch_size": 14,
-                    "merge_size": 2,
-                    "default_long_side": 2016
-                },
-                "decode_needs_media": decode_needs_media
-            }))
-            .map(Arc::new)
-        };
-        let model = ModelId("stub-model".into());
-        let with_workers = |plans: Vec<Option<Arc<MediaPlan>>>| {
-            let ctx = AppContext::stub();
-            for (i, (media_plan, mode)) in plans
-                .into_iter()
-                .zip([WorkerMode::Prefill, WorkerMode::Decode, WorkerMode::Decode])
+    fn image_expansion_needs_every_worker_to_report_it() {
+        use WorkerMode::{Decode, Prefill};
+        let workers = |flags: &[(WorkerMode, bool)]| -> Vec<Arc<Worker>> {
+            flags
+                .iter()
                 .enumerate()
-            {
-                let spec = WorkerSpec {
-                    id: WorkerId(format!("w{i}")),
-                    url: format!("http://w{i}:30000"),
-                    mode,
-                    model_ids: vec![model.clone()],
-                    ..Default::default()
-                };
-                let profile = EngineProfile {
-                    media_plan,
-                    ..EngineProfile::from(WireProtocol::default())
-                };
-                ctx.registry.add_with_cb(spec, None, profile).unwrap();
-            }
-            model_media_plan(&ctx, &model).map(|plan| plan.decode_needs_media)
+                .map(|(i, &(mode, expands))| {
+                    let (spec, profile) = image_worker(i, mode, expands);
+                    Arc::new(Worker::with_cb_config(spec, None, profile))
+                })
+                .collect()
         };
-        assert_eq!(with_workers(vec![plan(false), plan(false)]), Some(false));
-        assert_eq!(with_workers(vec![plan(false), plan(true)]), None);
-        assert_eq!(with_workers(vec![plan(false), None]), None);
-        assert_eq!(with_workers(vec![None, plan(false)]), None);
-        assert_eq!(with_workers(vec![]), None);
+        assert!(workers_expand_images(&workers(&[
+            (Prefill, true),
+            (Decode, true)
+        ])));
+        assert!(!workers_expand_images(&workers(&[
+            (Prefill, true),
+            (Decode, false)
+        ])));
+        assert!(!workers_expand_images(&workers(&[
+            (Prefill, false),
+            (Decode, true)
+        ])));
+        assert!(!workers_expand_images(&workers(&[])));
+    }
+
+    #[test]
+    fn image_expansion_needs_the_model_files_planner_and_the_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = AppContext::stub();
+        let model = ModelId("stub-model".into());
+        for (i, mode) in [WorkerMode::Prefill, WorkerMode::Decode]
+            .into_iter()
+            .enumerate()
+        {
+            let (spec, profile) = image_worker(i, mode, true);
+            ctx.registry.add_with_cb(spec, None, profile).unwrap();
+        }
+        assert!(model_image_planner(&ctx, &model).is_none());
+        ctx.config.model.tokenizer_path = Some(crate::tokenizer::minimax_model_dir(
+            dir.path(),
+            "MiniMaxM3SparseForConditionalGeneration",
+        ));
+        ctx.preprocessor = Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            Arc::clone(&ctx.metrics),
+        );
+        assert!(model_image_planner(&ctx, &model).is_some());
+        let (spec, profile) = image_worker(2, WorkerMode::Decode, false);
+        ctx.registry.add_with_cb(spec, None, profile).unwrap();
+        assert!(model_image_planner(&ctx, &model).is_none());
     }
 
     #[test]
