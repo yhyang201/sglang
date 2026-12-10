@@ -23,7 +23,9 @@ mod thinking;
 use self::legacy::LegacyFormatter;
 use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
-pub use self::media::{extract_images, extract_videos};
+#[cfg(feature = "tokenizer")]
+use self::media::has_media_parts;
+pub use self::media::{RemoteImageInlining, extract_images, extract_videos};
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
@@ -369,6 +371,55 @@ impl ChatFormatter {
                 })
             });
         Some(encoded.map_err(|message| TemplateError::Renderer { message }))
+    }
+
+    #[cfg(feature = "tokenizer")]
+    pub fn encode_chat_request_with_images(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        tokenizer: &dyn crate::TextTokenizer,
+    ) -> Option<Result<EncodedPrompt, crate::ProcessorError>> {
+        if !has_media_parts(request) {
+            return None;
+        }
+        if let Some(encoded) = self.encode_multimodal_request(request.clone(), default_kwargs) {
+            return Some(
+                encoded.map_err(|error| crate::ProcessorError::InvalidRequest(error.to_string())),
+            );
+        }
+        let (prompt, continuation, images) = self
+            .render_request_with_images(request.clone(), default_kwargs)
+            .ok()?;
+        let segments = prompt
+            .encode_segments()
+            .unwrap_or_else(|| vec![dynamo_tokenizers::EncodeSegment::new(prompt.as_str(), true)]);
+        let encoded = tokenizer
+            .encode_chat(&segments, &continuation)
+            .and_then(|ids| {
+                ids.into_iter()
+                    .map(|id| {
+                        u32::try_from(id).map_err(|_| {
+                            crate::ProcessorError::Tokenize(format!("negative token id {id}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map(|ids| EncodedPrompt {
+                text: prompt.into_text() + &continuation,
+                ids,
+                images,
+            });
+        Some(encoded)
+    }
+
+    pub fn remote_image_inlining(&self) -> RemoteImageInlining {
+        match self {
+            ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
+                RemoteImageInlining::DEEPSEEK_RECIPE
+            }
+            _ => RemoteImageInlining::default(),
+        }
     }
 
     /// The template's stop strings — Python `Conversation.stop_str`

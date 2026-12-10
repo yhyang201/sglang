@@ -10,8 +10,9 @@ context carries. The tokenizer comes from SGLang's `get_tokenizer`.
 
 MiniMax cases may also supply `chat_template` for a server-side template override.
 A fixture with `"multimodal": true` is served as a multimodal model and also
-records the image and video URLs the processor receives, in order. A MiniMax case
-with `with_images: true` is served the same way and records its image URLs.
+records the image and video URLs the processor receives, in order. A case with
+`with_images: true` (GLM-5.3, MiniMax-M3, Qwen3.8) is served the same way and
+records its image URLs.
 
 Run from rust/sglang-processor in a SGLang Python environment with the
 checkpoints cached:

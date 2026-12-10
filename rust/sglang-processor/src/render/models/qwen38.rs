@@ -421,7 +421,8 @@ mod tests {
     }
 
     /// A developer turn fails as in Python on the fallback path too, which media
-    /// requests take, rather than rendering as the system turn Dynamo folds it into.
+    /// requests that `render_request_with_images` does not render take, rather than
+    /// rendering as the system turn Dynamo folds it into.
     #[test]
     fn developer_turn_fails_on_the_fallback_path() {
         let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(

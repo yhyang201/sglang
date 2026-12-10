@@ -327,6 +327,14 @@ fn swaps_sides(header: &Header<'_>) -> bool {
 }
 
 pub fn probe_image_size(data: &[u8]) -> Result<ImageSize, ProcessorError> {
+    probe(data, true)
+}
+
+pub fn probe_stored_image_size(data: &[u8]) -> Result<ImageSize, ProcessorError> {
+    probe(data, false)
+}
+
+fn probe(data: &[u8], oriented: bool) -> Result<ImageSize, ProcessorError> {
     let header = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(data)
     } else if data.starts_with(&[0xFF, 0xD8]) {
@@ -346,7 +354,7 @@ pub fn probe_image_size(data: &[u8]) -> Result<ImageSize, ProcessorError> {
     if size.height == 0 || size.width == 0 {
         return Err(invalid("empty image"));
     }
-    if swaps_sides(&header) {
+    if oriented && swaps_sides(&header) {
         return Ok(ImageSize {
             height: size.width,
             width: size.height,

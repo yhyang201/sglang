@@ -1,8 +1,6 @@
-use serde::Deserialize;
-
 use super::{
-    ImageGrid, ImageInput, ImageOptions, ImagePlan, ImageSize, PlannedImage, PlannedRequest,
-    WrappedImageTokens, content_digest, probe_image_size,
+    ImageGrid, ImageInput, ImageOptions, ImagePlan, ImageSize, ImageSizePolicy, PlannedImage,
+    PlannedRequest, WrappedImageTokens, content_digest,
 };
 use crate::ProcessorError;
 
@@ -11,18 +9,20 @@ const MIN_SHORT_SIDE: u32 = 112;
 const MIN_LONG_SIDE_PIXEL: i64 = 112;
 const MAX_LONG_SIDE_PIXEL: i64 = 3584;
 const MAX_ASPECT_RATIO: f64 = 200.0;
+pub(super) const DEFAULT_IMAGE_LONG_SIDE: u32 = 2016;
+pub(super) const DEFAULT_PATCH_SIZE: u32 = 14;
+pub(super) const DEFAULT_MERGE_SIZE: u32 = 2;
+pub(super) const IMAGE_TOKEN: &str = "]<]image[>[";
+pub(super) const IMAGE_START_TOKEN: &str = "]<]start of image[>[";
+pub(super) const IMAGE_END_TOKEN: &str = "]<]end of image[>[";
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MinimaxM31ImageSpec {
     pub image_token_id: i32,
     pub image_start_token_id: i32,
     pub image_end_token_id: i32,
     pub patch_size: u32,
     pub merge_size: u32,
-    pub default_long_side: u32,
-    #[serde(default)]
-    pub max_pixels: Option<u64>,
 }
 
 fn aligned_size(
@@ -58,13 +58,7 @@ fn aligned_size(
 
 impl MinimaxM31ImageSpec {
     pub(super) fn validate(&self) -> Result<(), ProcessorError> {
-        self.factor()?;
-        if self.max_pixels.is_some() {
-            return Err(ProcessorError::Internal(
-                "minimax_m31 plan: a server image max_pixels is not supported".into(),
-            ));
-        }
-        Ok(())
+        self.factor().map(|_| ())
     }
 
     fn factor(&self) -> Result<u32, ProcessorError> {
@@ -78,7 +72,7 @@ impl MinimaxM31ImageSpec {
 
     fn long_side(&self, options: ImageOptions, factor: u32) -> Result<u32, ProcessorError> {
         let Some(value) = options.max_long_side_pixel else {
-            return Ok(self.default_long_side);
+            return Ok(DEFAULT_IMAGE_LONG_SIDE);
         };
         if !(MIN_LONG_SIDE_PIXEL..=MAX_LONG_SIDE_PIXEL).contains(&value)
             || value % i64::from(factor) != 0
@@ -98,11 +92,6 @@ impl MinimaxM31ImageSpec {
     ) -> Result<ImagePlan, ProcessorError> {
         let factor = self.factor()?;
         let long_side = self.long_side(options, factor)?;
-        if options.max_long_side_pixel.is_none() && self.max_pixels.is_some() {
-            return Err(ProcessorError::Internal(
-                "minimax_m31 plan: a server image max_pixels is not supported".into(),
-            ));
-        }
         let resized = aligned_size(size, factor, long_side)?;
         let pixels = u64::from(resized.height) * u64::from(resized.width);
         if pixels > MAX_IMAGE_PIXELS {
@@ -127,6 +116,7 @@ impl MinimaxM31ImageSpec {
         &self,
         input_ids: &[i32],
         images: &[ImageInput<'_>],
+        image_size: ImageSizePolicy,
     ) -> Result<PlannedRequest, ProcessorError> {
         let placeholders = input_ids
             .iter()
@@ -158,7 +148,7 @@ impl MinimaxM31ImageSpec {
         let images = &images[..placeholders];
         let sizes = images
             .iter()
-            .map(|image| probe_image_size(image.bytes))
+            .map(|image| image_size.probe(image.bytes))
             .collect::<Result<Vec<_>, _>>()?;
         let plans = sizes
             .iter()

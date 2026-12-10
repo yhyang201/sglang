@@ -1,0 +1,267 @@
+{
+  "Qwen2.5-VL-7B-Instruct": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 151655,
+      "patch_size": 14,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 3136,
+      "max_pixels": 12845056,
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3-VL-235B-A22B-Instruct": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 151655,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3-VL-2B-Instruct": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 151655,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3.5-0.8B": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 248056,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3.5-397B-A17B": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 248056,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3.6-35B-A3B": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 248056,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3.8-27B": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 248056,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen3.8-Flash-Next": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 248056,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "Qwen4-35B-A3B": {
+    "family": "qwen_vl",
+    "image": {
+      "family": "qwen_vl",
+      "image_token_id": 248056,
+      "patch_size": 16,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "min_pixels": 65536,
+      "max_pixels": 16777216,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "resample": "aten_u8"
+    }
+  },
+  "GLM-5.3-Flash": {
+    "family": "glm5_next",
+    "image": {
+      "family": "glm5_next",
+      "image_token_id": 154854,
+      "video_token_id": 154855,
+      "patch_size": 14,
+      "merge_size": 2,
+      "temporal_patch_size": 2,
+      "patch_expand_factor": 1,
+      "min_image_tokens": 16,
+      "max_image_tokens": 8000
+    }
+  },
+  "DeepSeek-V4.1-Flash": {
+    "family": "deepseek_v41",
+    "image": {
+      "family": "deepseek_v41",
+      "image_token_id": 129264,
+      "vision_patch_size": 14,
+      "vision_downsample_ratio": 3,
+      "vision_min_pixels": 295936,
+      "vision_max_n_token": 1024,
+      "vision_max_wh_ratio": null
+    }
+  },
+  "DeepSeek-V4-Flash": {
+    "family": "deepseek_v41",
+    "image": null
+  },
+  "DeepSeek-V4-Pro": {
+    "family": "deepseek_v41",
+    "image": null
+  },
+  "MiniMax-M3.1-Flash": {
+    "family": "minimax_m31",
+    "image": {
+      "family": "minimax_m31",
+      "image_token_id": 200025,
+      "image_start_token_id": 200029,
+      "image_end_token_id": 200030,
+      "patch_size": 14,
+      "merge_size": 2,
+      "default_long_side": 2016
+    }
+  },
+  "Kimi-K3": {
+    "family": "kimi_k3",
+    "image": null
+  },
+  "Kimi-K3.1-Pro": {
+    "family": "kimi_k3",
+    "image": null
+  },
+  "Kimi-K2.5": {
+    "family": null,
+    "image": null
+  }
+}

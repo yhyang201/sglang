@@ -2,6 +2,38 @@
 
 use serde_json::Value;
 
+use super::models::{deepseek_v4_inlines_image_mime, deepseek_v4_inlines_image_url};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteImageInlining {
+    deepseek_recipe: bool,
+}
+
+impl RemoteImageInlining {
+    pub(super) const DEEPSEEK_RECIPE: Self = Self {
+        deepseek_recipe: true,
+    };
+
+    pub fn allows_url(self, url: &str) -> bool {
+        !self.deepseek_recipe || deepseek_v4_inlines_image_url(url)
+    }
+
+    pub fn allows_mime(self, mime: &str) -> bool {
+        !self.deepseek_recipe || deepseek_v4_inlines_image_mime(mime)
+    }
+}
+
+#[cfg(feature = "tokenizer")]
+pub(super) fn has_media_parts(request: &Value) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] != "text"))
+        })
+    })
+}
+
 /// The source (URL, `data:` URL, file path or bare base64) of every image part
 /// of `messages`, in message order then part order, any role. Mirrors
 /// `parser/jinja_template_utils.py::process_content_for_template_format` (the
@@ -85,5 +117,33 @@ mod tests {
             let messages = json!([{"role": "user", "content": [part]}]);
             assert!(extract_images(&messages).is_err(), "{messages}");
         }
+    }
+
+    #[test]
+    fn deepseek_recipe_inlines_only_what_it_accepts() {
+        let recipe = RemoteImageInlining::DEEPSEEK_RECIPE;
+        for mime in [
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/gif",
+            "image/webp",
+        ] {
+            assert!(recipe.allows_mime(mime), "{mime}");
+        }
+        for mime in [
+            "image/bmp",
+            "image/tiff",
+            "image/svg+xml",
+            "application/octet-stream",
+        ] {
+            assert!(!recipe.allows_mime(mime), "{mime}");
+            assert!(RemoteImageInlining::default().allows_mime(mime), "{mime}");
+        }
+        let url = |len: usize| format!("https://example.com/{}", "a".repeat(len - 20));
+        assert_eq!(url(8192).len(), 8192);
+        assert!(recipe.allows_url(&url(8192)));
+        assert!(!recipe.allows_url(&url(8193)));
+        assert!(RemoteImageInlining::default().allows_url(&url(8193)));
     }
 }
