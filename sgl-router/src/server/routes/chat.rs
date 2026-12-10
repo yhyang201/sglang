@@ -864,6 +864,81 @@ mod tests {
     use crate::tokenizer::TokenizerRegistry;
     use std::time::Duration;
 
+    fn image_worker(
+        i: usize,
+        mode: WorkerMode,
+        expands: bool,
+    ) -> (crate::discovery::WorkerSpec, crate::workers::EngineProfile) {
+        let spec = crate::discovery::WorkerSpec {
+            id: WorkerId(format!("w{i}")),
+            url: format!("http://w{i}:30000"),
+            mode,
+            model_ids: vec![ModelId("stub-model".into())],
+            ..Default::default()
+        };
+        let profile = crate::workers::EngineProfile {
+            router_image_expansion: expands,
+            ..crate::workers::EngineProfile::from(crate::workers::WireProtocol::default())
+        };
+        (spec, profile)
+    }
+
+    #[test]
+    fn image_expansion_needs_every_worker_to_report_it() {
+        use WorkerMode::{Decode, Prefill};
+        let workers = |flags: &[(WorkerMode, bool)]| -> Vec<Arc<Worker>> {
+            flags
+                .iter()
+                .enumerate()
+                .map(|(i, &(mode, expands))| {
+                    let (spec, profile) = image_worker(i, mode, expands);
+                    Arc::new(Worker::with_cb_config(spec, None, profile))
+                })
+                .collect()
+        };
+        assert!(workers_expand_images(&workers(&[
+            (Prefill, true),
+            (Decode, true)
+        ])));
+        assert!(!workers_expand_images(&workers(&[
+            (Prefill, true),
+            (Decode, false)
+        ])));
+        assert!(!workers_expand_images(&workers(&[
+            (Prefill, false),
+            (Decode, true)
+        ])));
+        assert!(!workers_expand_images(&workers(&[])));
+    }
+
+    #[test]
+    fn image_expansion_needs_the_model_files_planner_and_the_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = AppContext::stub();
+        let model = ModelId("stub-model".into());
+        for (i, mode) in [WorkerMode::Prefill, WorkerMode::Decode]
+            .into_iter()
+            .enumerate()
+        {
+            let (spec, profile) = image_worker(i, mode, true);
+            ctx.registry.add_with_cb(spec, None, profile).unwrap();
+        }
+        assert!(model_image_planner(&ctx, &model).is_none());
+        ctx.config.model.tokenizer_path = Some(crate::tokenizer::minimax_model_dir(
+            dir.path(),
+            "MiniMaxM3SparseForConditionalGeneration",
+        ));
+        ctx.preprocessor = Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            Arc::clone(&ctx.metrics),
+        );
+        assert!(model_image_planner(&ctx, &model).is_some());
+        let (spec, profile) = image_worker(2, WorkerMode::Decode, false);
+        ctx.registry.add_with_cb(spec, None, profile).unwrap();
+        assert!(model_image_planner(&ctx, &model).is_none());
+    }
+
     #[test]
     fn max_body_bytes_resolves_from_the_env_value() {
         use std::ffi::OsStr;

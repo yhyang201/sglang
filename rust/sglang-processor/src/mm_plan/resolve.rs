@@ -270,3 +270,190 @@ fn dynamo_spec(family: ImageFamily, _: &ModelConfigs) -> Result<ImagePlanSpec, P
         family.name()
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    use super::super::minimax_m31::DEFAULT_IMAGE_LONG_SIDE;
+    use super::*;
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mm_plan")
+    }
+
+    fn read(dir: &Path, file: &str) -> Option<Value> {
+        let text = std::fs::read_to_string(dir.join(file)).ok()?;
+        Some(serde_json::from_str(&text).unwrap_or_else(|error| panic!("{file}: {error}")))
+    }
+
+    fn checkpoint(name: &str) -> (ModelConfigs, HashMap<String, u32>) {
+        let dir = fixtures().join(name);
+        assert!(dir.is_dir(), "{name}");
+        let configs = ModelConfigs::read(|file| read(&dir, file));
+        let tokens = read(&dir, "added_tokens.json")
+            .map(|tokens| serde_json::from_value(tokens).unwrap())
+            .unwrap_or_default();
+        (configs, tokens)
+    }
+
+    fn validated() -> serde_json::Map<String, Value> {
+        let specs = read(&fixtures(), "specs.json").unwrap();
+        specs.as_object().unwrap().clone()
+    }
+
+    fn resolve(name: &str) -> Result<Option<ImagePlanner>, ProcessorError> {
+        let (configs, tokens) = checkpoint(name);
+        ImagePlanner::from_model_files(&configs, &|token| tokens.get(token).copied())
+    }
+
+    #[test]
+    fn checkpoints_resolve_to_their_family() {
+        for (name, want) in validated() {
+            let (configs, _) = checkpoint(&name);
+            assert_eq!(
+                ImageFamily::detect(&configs.config).map(ImageFamily::name),
+                want["family"].as_str(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_spec_equals_the_validated_one() {
+        let want = &validated()["MiniMax-M3.1-Flash"]["image"];
+        let planner = resolve("MiniMax-M3.1-Flash").unwrap().unwrap();
+        assert_eq!(planner.image_size(), ImageSizePolicy::ExifOriented);
+        let field = |key: &str| want[key].as_i64().unwrap();
+        assert_eq!(
+            planner.spec(),
+            &ImagePlanSpec::MinimaxM31(MinimaxM31ImageSpec {
+                image_token_id: field("image_token_id") as i32,
+                image_start_token_id: field("image_start_token_id") as i32,
+                image_end_token_id: field("image_end_token_id") as i32,
+                patch_size: field("patch_size") as u32,
+                merge_size: field("merge_size") as u32,
+            })
+        );
+        assert_eq!(
+            field("default_long_side"),
+            i64::from(DEFAULT_IMAGE_LONG_SIDE)
+        );
+    }
+
+    #[cfg(feature = "mm")]
+    #[test]
+    fn dynamo_specs_equal_the_validated_ones() {
+        use super::super::tests::dynamo_planner;
+
+        let mut checked = 0;
+        for (name, want) in validated() {
+            let image = &want["image"];
+            if image.is_null() || want["family"] == "minimax_m31" {
+                continue;
+            }
+            let planner = resolve(&name)
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .unwrap_or_else(|| panic!("{name}: no planner"));
+            let validated = dynamo_planner(image, ImageSizePolicy::ExifOriented).unwrap();
+            assert_eq!(planner, validated, "{name}");
+            checked += 1;
+        }
+        assert_eq!(checked, 11);
+    }
+
+    #[cfg(not(feature = "mm"))]
+    #[test]
+    fn dynamo_families_need_the_mm_feature() {
+        for name in ["Qwen3.8-Flash-Next", "GLM-5.3-Flash", "DeepSeek-V4.1-Flash"] {
+            assert!(resolve(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn checkpoints_without_a_planner() {
+        for (name, want) in validated() {
+            if want["image"].is_null() {
+                assert_eq!(resolve(&name), Ok(None), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_checkpoints_resolve_as_qwen4_exp() {
+        let (configs, _) = checkpoint("Qwen4-35B-A3B");
+        assert_eq!(configs.config["model_type"], "qwen4_moe");
+        assert_eq!(
+            architectures(&configs.config),
+            ["Qwen4ExpForConditionalGeneration"]
+        );
+        let mut qwen4 = configs.config.clone();
+        qwen4["model_type"] = "qwen4_dense".into();
+        assert_eq!(ImageFamily::detect(&qwen4), None);
+    }
+
+    #[test]
+    fn deepseek_needs_a_vision_tower() {
+        let (configs, _) = checkpoint("DeepSeek-V4.1-Flash");
+        assert_eq!(architectures(&configs.config), ["DeepseekV4ForCausalLM"]);
+        assert!(has_deepseek_vision_tower(&configs.config));
+        let mut language_only = configs.config.clone();
+        language_only["language_model_only"] = true.into();
+        let mut no_layers = configs.config.clone();
+        no_layers["vision_config"]["num_hidden_layers"] = 0.into();
+        let mut v4 = configs.config.clone();
+        v4["model_type"] = "deepseek_v4".into();
+        for config in [language_only, no_layers, v4] {
+            assert!(!has_deepseek_vision_tower(&config), "{config}");
+            let configs = ModelConfigs {
+                config,
+                ..ModelConfigs::default()
+            };
+            assert_eq!(
+                ImagePlanner::from_model_files(&configs, &|_| None),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_refuses_what_the_engine_refuses() {
+        let (configs, tokens) = checkpoint("MiniMax-M3.1-Flash");
+        let lookup = |token: &str| tokens.get(token).copied();
+        let mut mrope = configs.clone();
+        mrope.config["text_config"]["rope_scaling"] = json!({"mrope_section": [16, 24, 24]});
+        assert!(ImagePlanner::from_model_files(&mrope, &lookup).is_err());
+        let missing = |token: &str| (token != IMAGE_END_TOKEN).then(|| lookup(token)).flatten();
+        assert!(ImagePlanner::from_model_files(&configs, &missing).is_err());
+        let mut merge = configs.clone();
+        merge.preprocessor_config.as_mut().unwrap()["merge_size"] = 4.into();
+        let planner = ImagePlanner::from_model_files(&merge, &lookup)
+            .unwrap()
+            .unwrap();
+        let want = MinimaxM31ImageSpec {
+            image_token_id: 200025,
+            image_start_token_id: 200029,
+            image_end_token_id: 200030,
+            patch_size: 14,
+            merge_size: 4,
+        };
+        assert_eq!(planner.spec(), &ImagePlanSpec::MinimaxM31(want));
+    }
+
+    #[test]
+    fn families_carry_the_engine_image_size() {
+        for row in FAMILIES {
+            let want = match row.family {
+                ImageFamily::KimiK3 => ImageSizePolicy::Stored,
+                _ => ImageSizePolicy::ExifOriented,
+            };
+            assert_eq!(row.family.image_size(), want, "{}", row.name);
+        }
+        assert_eq!(ImageFamily::detect(&Value::Null), None);
+        assert_eq!(
+            ImageFamily::detect(&json!({"architectures": ["LlamaForCausalLM"]})),
+            None
+        );
+    }
+}

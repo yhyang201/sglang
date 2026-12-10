@@ -152,3 +152,254 @@ fn expand_image_chat(
         images: planned.images,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use dynamo_tokenizers::EncodeSegment;
+    use serde_json::json;
+
+    use super::super::tests::{jpeg, minimax_planner, png};
+    use super::super::{ImageSize, ImageSizePolicy, content_digest};
+    use super::*;
+
+    struct WordTokenizer;
+
+    impl TextTokenizer for WordTokenizer {
+        fn encode(
+            &self,
+            text: &str,
+            _add_special_tokens: bool,
+        ) -> Result<Vec<i32>, ProcessorError> {
+            Ok(text
+                .split_inclusive("]<]image[>[")
+                .flat_map(|piece| match piece.strip_suffix("]<]image[>[") {
+                    Some(text) => vec![text.len() as i32 + 1, 200025],
+                    None => vec![piece.len() as i32 + 1],
+                })
+                .collect())
+        }
+
+        fn encode_chat(
+            &self,
+            prompt: &[EncodeSegment<'_>],
+            continuation: &str,
+        ) -> Result<Vec<i32>, ProcessorError> {
+            assert!(continuation.is_empty());
+            let text: String = prompt.iter().map(|segment| segment.text).collect();
+            self.encode(&text, false)
+        }
+    }
+
+    fn minimax() -> ChatFormatter {
+        let template = "{% for m in messages %}{% if m.content is string %}{{ m.content }}\
+            {% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+            {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
+        ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": template}),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap()
+    }
+
+    fn planner(image_size: ImageSizePolicy) -> ImagePlanner {
+        minimax_planner(image_size)
+    }
+
+    fn data_url(mime: &str, bytes: &[u8]) -> String {
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    fn image(url: String) -> Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn chat(parts: Vec<Value>) -> Value {
+        json!({"messages": [{"role": "user", "content": parts}]})
+    }
+
+    fn expand(request: &Value, image_size: ImageSizePolicy) -> ImageChat {
+        minimax().encode_image_chat_request(
+            request,
+            &HashMap::new(),
+            &WordTokenizer,
+            &planner(image_size),
+        )
+    }
+
+    #[test]
+    fn expands_an_inline_image_chat() {
+        let first = png(448, 448);
+        let second = jpeg(448, 224, 6);
+        let request = chat(vec![
+            json!({"type": "text", "text": "ab"}),
+            image(data_url("image/png", &first)),
+            json!({"type": "text", "text": "c"}),
+            image(data_url("image/jpeg", &second)),
+        ]);
+        let ImageChat::Expanded(chat) = expand(&request, ImageSizePolicy::ExifOriented) else {
+            panic!("not expanded");
+        };
+        assert_eq!(chat.prompt_ids, [3, 200025, 2, 200025, 2]);
+        let mut want = vec![3, 200024];
+        want.extend([200025; 256]);
+        want.extend([200026, 2, 200024]);
+        want.extend([200025; 128]);
+        want.extend([200026, 2]);
+        assert_eq!(chat.input_ids, want);
+        let offsets: Vec<_> = chat.images.iter().map(|image| image.offset).collect();
+        assert_eq!(offsets, [(2, 257), (261, 388)]);
+        let counts: Vec<_> = chat
+            .images
+            .iter()
+            .map(|image| image.plan.num_tokens)
+            .collect();
+        assert_eq!(counts, [256, 128]);
+        assert_eq!(
+            chat.images[1].plan.size,
+            ImageSize {
+                height: 448,
+                width: 224
+            }
+        );
+        assert_eq!(chat.images[0].digest, content_digest(&first));
+        assert_eq!(chat.images[1].digest, content_digest(&second));
+
+        let ImageChat::Expanded(stored) = expand(&request, ImageSizePolicy::Stored) else {
+            panic!("not expanded");
+        };
+        assert_eq!(
+            stored.images[1].plan.size,
+            ImageSize {
+                height: 224,
+                width: 448
+            }
+        );
+    }
+
+    #[test]
+    fn declines_what_it_cannot_reproduce() {
+        let inline = || image(data_url("image/png", &png(448, 448)));
+        let mut detail = inline();
+        detail["image_url"]["detail"] = json!("low");
+        let mut extra_key = inline();
+        extra_key["uuid"] = json!("a");
+        for (request, want) in [
+            (
+                chat(vec![json!({"type": "text", "text": "hi"})]),
+                ImageChatDecline::NoImages,
+            ),
+            (json!({"messages": "hi"}), ImageChatDecline::NoImages),
+            (
+                chat(vec![image("https://example.com/a.png".into())]),
+                ImageChatDecline::UnsupportedContent,
+            ),
+            (chat(vec![detail]), ImageChatDecline::UnsupportedContent),
+            (chat(vec![extra_key]), ImageChatDecline::UnsupportedContent),
+            (
+                chat(vec![
+                    inline(),
+                    json!({"type": "file", "file": {"file_data": "data:image/png;base64,AA=="}}),
+                ]),
+                ImageChatDecline::UnsupportedContent,
+            ),
+            (
+                chat(vec![
+                    inline(),
+                    json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}}),
+                ]),
+                ImageChatDecline::UnsupportedContent,
+            ),
+            (
+                chat(vec![image("data:image/png,raw".into())]),
+                ImageChatDecline::UndecodableImage,
+            ),
+        ] {
+            let ImageChat::Declined(decline, _) = expand(&request, ImageSizePolicy::ExifOriented)
+            else {
+                panic!("{request}: expanded");
+            };
+            assert_eq!(decline, want, "{request}");
+        }
+        let refused = chat(vec![image(data_url("image/png", &png(1, 448)))]);
+        assert!(matches!(
+            expand(&refused, ImageSizePolicy::ExifOriented),
+            ImageChat::Declined(ImageChatDecline::Plan(_), _)
+        ));
+        let text_only = ChatFormatter::deepseek_v4(true, None).unwrap();
+        assert_eq!(
+            text_only.encode_image_chat_request(
+                &chat(vec![inline()]),
+                &HashMap::new(),
+                &WordTokenizer,
+                &planner(ImageSizePolicy::ExifOriented),
+            ),
+            ImageChat::Declined(ImageChatDecline::NotRendered, None)
+        );
+    }
+
+    #[test]
+    fn a_decline_after_rendering_returns_the_render() {
+        let refused = data_url("image/png", &png(1, 448));
+        let request = chat(vec![
+            json!({"type": "text", "text": "ab"}),
+            image(refused.clone()),
+            image("data:image/png,raw".into()),
+        ]);
+        let ImageChat::Declined(ImageChatDecline::UndecodableImage, Some(rendered)) =
+            expand(&request, ImageSizePolicy::ExifOriented)
+        else {
+            panic!("not declined after rendering");
+        };
+        assert_eq!(
+            rendered,
+            RenderedImageChat {
+                prompt_ids: vec![3, 200025, 1, 200025, 2],
+                images: vec![refused.clone(), "data:image/png,raw".into()],
+            }
+        );
+        let request = chat(vec![
+            json!({"type": "text", "text": "ab"}),
+            image(refused.clone()),
+        ]);
+        let ImageChat::Declined(ImageChatDecline::Plan(_), Some(rendered)) =
+            expand(&request, ImageSizePolicy::ExifOriented)
+        else {
+            panic!("not declined after rendering");
+        };
+        assert_eq!(rendered.prompt_ids, [3, 200025, 2]);
+        assert_eq!(rendered.images, [refused]);
+        let remote = chat(vec![image("https://example.com/a.png".into())]);
+        assert_eq!(
+            expand(&remote, ImageSizePolicy::ExifOriented),
+            ImageChat::Declined(ImageChatDecline::UnsupportedContent, None)
+        );
+    }
+
+    #[test]
+    fn inline_image_parts_carry_only_a_data_url() {
+        let url = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        assert!(is_inline_image_part(&url("data:image/png;base64,AA==")));
+        assert!(!is_inline_image_part(&url("https://example.com/a.png")));
+        let mut detail = url("data:image/png;base64,AA==");
+        detail["image_url"]["detail"] = json!("auto");
+        assert!(!is_inline_image_part(&detail));
+        assert!(!is_inline_image_part(
+            &json!({"type": "image_url", "image_url": "data:image/png;base64,AA=="})
+        ));
+        assert!(!is_inline_image_part(&json!({"type": "text", "text": "x"})));
+    }
+
+    #[test]
+    fn data_urls_decode_only_as_base64() {
+        assert_eq!(
+            decode_data_url("data:image/png;base64,aGVsbG8="),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(decode_data_url("data:image/png,hello"), None);
+        assert_eq!(decode_data_url("data:image/png;base64,!!"), None);
+        assert_eq!(decode_data_url("https://example.com/a.png"), None);
+    }
+}

@@ -421,7 +421,8 @@ mod tests {
     }
 
     /// A developer turn fails as in Python on the fallback path too, which media
-    /// requests take, rather than rendering as the system turn Dynamo folds it into.
+    /// requests that `render_request_with_images` does not render take, rather than
+    /// rendering as the system turn Dynamo folds it into.
     #[test]
     fn developer_turn_fails_on_the_fallback_path() {
         let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": concat!(
@@ -455,5 +456,99 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|(prompt, _)| prompt.into_text())),
         }
+    }
+
+    const IMAGE_TEMPLATE: &str = concat!(
+        "{#- <function= <parameter= preserve_thinking Reasoning effort is set to -#}",
+        "{%- set image_count = namespace(value=0) %}",
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+        "{% if m.content is string %}{{ m.content }}{% else %}",
+        "{%- for part in m.content %}{% if part.type == 'image' %}",
+        "{%- if m.role == 'system' %}{{ raise_exception('System message cannot contain images.') }}{% endif %}",
+        "{%- set image_count.value = image_count.value + 1 %}",
+        "{%- if add_vision_id %}Picture {{ image_count.value }}: {% endif %}",
+        "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ part.text }}{% endif %}",
+        "{%- endfor %}{% endif %}<|im_end|>\n{% endfor -%}"
+    );
+
+    fn image(url: &str) -> serde_json::Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn render_images(
+        template: &str,
+        request: serde_json::Value,
+    ) -> Result<(String, Vec<String>), TemplateError> {
+        ChatFormatter::from_tokenizer_config(&json!({"chat_template": template}))
+            .unwrap()
+            .render_request_with_images(request, &HashMap::new())
+            .map(|(prompt, _, images)| (prompt.into_text(), images))
+    }
+
+    #[test]
+    fn images_render_in_placeholder_order() {
+        let request = json!({
+            "messages": [
+                {"role": "user", "content": [image("a"), {"type": "text", "text": "x"}]},
+                {"role": "assistant", "content": "y"},
+                {"role": "user", "content": [{"type": "text", "text": "z"}, image("b")]},
+            ],
+            "chat_template_kwargs": {"add_vision_id": true}
+        });
+        let (prompt, images) = render_images(IMAGE_TEMPLATE, request).unwrap();
+        assert_eq!(
+            prompt,
+            concat!(
+                "<|im_start|>user\nPicture 1: <|vision_start|><|image_pad|><|vision_end|>x<|im_end|>\n",
+                "<|im_start|>assistant\ny<|im_end|>\n",
+                "<|im_start|>user\nzPicture 2: <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n"
+            )
+        );
+        assert_eq!(images, ["a", "b"]);
+    }
+
+    #[test]
+    fn unrenderable_images_fall_back() {
+        let user = |content: serde_json::Value| json!({"messages": [{"role": "user", "content": content}]});
+        let text = |text: &str| json!({"type": "text", "text": text});
+        for request in [
+            user(json!([image("a"), {"type": "video_url", "video_url": {"url": "v"}}])),
+            user(json!([{"type": "input_image", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": "a"}])),
+            user(json!([image("a"), text("<|image_pad|>")])),
+            user(json!([image("a"), text("<|video_pad|>")])),
+            user(json!([image("a"), text("a\u{1c}")])),
+            json!({
+                "messages": [
+                    {"role": "user", "content": [image("a")]},
+                    {"role": "assistant", "content": "partial"},
+                ],
+                "continue_final_message": true,
+            }),
+        ] {
+            assert!(
+                matches!(
+                    render_images(IMAGE_TEMPLATE, request.clone()),
+                    Err(TemplateError::NeedsRenderFallback { .. })
+                ),
+                "{request}"
+            );
+        }
+        let text_only = concat!(
+            "{#- <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to -#}",
+            "{%- for m in messages %}{{ m.content }}{% endfor %}"
+        );
+        assert!(matches!(
+            render_images(text_only, user(json!([image("a")]))),
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+        let system = json!({"messages": [
+            {"role": "system", "content": [image("a")]},
+            {"role": "user", "content": "q"},
+        ]});
+        assert!(matches!(
+            render_images(IMAGE_TEMPLATE, system),
+            Err(TemplateError::Renderer { .. })
+        ));
     }
 }

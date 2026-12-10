@@ -118,4 +118,32 @@ mod tests {
             assert!(extract_images(&messages).is_err(), "{messages}");
         }
     }
+
+    #[test]
+    fn deepseek_recipe_inlines_only_what_it_accepts() {
+        let recipe = RemoteImageInlining::DEEPSEEK_RECIPE;
+        for mime in [
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/gif",
+            "image/webp",
+        ] {
+            assert!(recipe.allows_mime(mime), "{mime}");
+        }
+        for mime in [
+            "image/bmp",
+            "image/tiff",
+            "image/svg+xml",
+            "application/octet-stream",
+        ] {
+            assert!(!recipe.allows_mime(mime), "{mime}");
+            assert!(RemoteImageInlining::default().allows_mime(mime), "{mime}");
+        }
+        let url = |len: usize| format!("https://example.com/{}", "a".repeat(len - 20));
+        assert_eq!(url(8192).len(), 8192);
+        assert!(recipe.allows_url(&url(8192)));
+        assert!(!recipe.allows_url(&url(8193)));
+        assert!(RemoteImageInlining::default().allows_url(&url(8193)));
+    }
 }

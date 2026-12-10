@@ -2078,6 +2078,368 @@ mod tests {
         (r, input)
     }
 
+    fn image_chat() -> PreparedRequest {
+        let body = json!({"model": "stub-model", "temperature": 0.7, "top_p": 1e-7, "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]}
+        ]});
+        let mut request = prepare_generate(json!({"text": "hi"}));
+        request.path = CHAT_PATH;
+        request.body = Bytes::from(body.to_string());
+        request.parsed_body = Some(body);
+        request.expanded_images = Some(ImagePrompt {
+            prompt_ids: vec![1, 9, 2],
+            expanded_ids: vec![1, 8, 9, 9, 7, 2],
+            image_sizes: vec![[28, 56]],
+        });
+        request
+    }
+
+    fn pd_bodies(request: &mut PreparedRequest) -> (Bytes, Option<Bytes>) {
+        let bootstrap = BootstrapFields {
+            host: "10.0.0.1".into(),
+            port: Some(8998),
+            room: 7,
+        };
+        request
+            .outgoing_body(&MetricsRegistry::new(), Some(&bootstrap), Some("r1"))
+            .unwrap()
+    }
+
+    fn reparsed_decode_body(prefill: &Bytes, request: &PreparedRequest) -> Bytes {
+        let prompt = request.expanded_images.as_ref().unwrap();
+        let mut value: Value = serde_json::from_slice(prefill).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        fields.insert("input_ids".into(), json!(prompt.expanded_ids));
+        fields.insert("image_sizes".into(), json!(prompt.image_sizes));
+        for message in fields["messages"].as_array_mut().unwrap() {
+            if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                parts.retain(|part| !is_inline_image_part(part));
+            }
+        }
+        Bytes::from(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn expanded_image_chat_sends_prefill_one_placeholder_per_image() {
+        let body: Value = serde_json::from_slice(&pd_bodies(&mut image_chat()).0).unwrap();
+        assert_eq!(body["input_ids"], json!([1, 9, 2]));
+        assert_eq!(body["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(body["bootstrap_room"], 7);
+        assert_eq!(body["rid"], "r1");
+        assert!(body.get("image_sizes").is_none());
+    }
+
+    #[test]
+    fn pd_decode_gets_the_image_free_body() {
+        let mut request = image_chat();
+        let (prefill, decode) = pd_bodies(&mut request);
+        assert!(pd_bodies(&mut prepare_generate(json!({"text": "hi"})))
+            .1
+            .is_none());
+        let (_, plain) = image_chat()
+            .outgoing_body(&MetricsRegistry::new(), None, Some("r1"))
+            .unwrap();
+        assert!(plain.is_none());
+
+        let decode = decode.unwrap();
+        assert_eq!(decode, reparsed_decode_body(&prefill, &request));
+        assert_eq!(
+            pd_bodies(&mut request),
+            (prefill.clone(), Some(decode.clone()))
+        );
+        let decode: Value = serde_json::from_slice(&decode).unwrap();
+        let mut want: Value = serde_json::from_slice(&prefill).unwrap();
+        want["input_ids"] = json!([1, 8, 9, 9, 7, 2]);
+        want["image_sizes"] = json!([[28, 56]]);
+        want["messages"][1]["content"] = json!([{"type": "text", "text": "what is this"}]);
+        assert_eq!(decode, want);
+    }
+
+    fn inline_png(width: u32, height: u32) -> String {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        format!("data:image/png;base64,{payload}")
+    }
+
+    fn deepseek_ctx(dir: &std::path::Path) -> Preprocessor {
+        let tokenizer = std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap();
+        let mut tokenizer: Value = serde_json::from_str(&tokenizer).unwrap();
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": 257, "content": "<｜deepseek_image｜>", "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, tokenizer.to_string()).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            json!({
+                "model_type": "deepseek_v41",
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "image_token_id": 257,
+                "vision_config": {
+                    "num_hidden_layers": 1,
+                    "patch_size": 14,
+                    "downsample_ratio": 3,
+                    "min_pixels": 295936,
+                    "max_image_tokens": 1024,
+                    "max_wh_ratio": null
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(path.to_str().unwrap().into());
+        Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            ctx.metrics,
+        )
+    }
+
+    fn planner(preprocessor: &Preprocessor) -> Arc<ImagePlanner> {
+        preprocessor
+            .tokenizers()
+            .image_planner("stub-model")
+            .unwrap()
+    }
+
+    fn deepseek_chat(second: Value) -> Value {
+        json!({"model": "stub-model", "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "compare"},
+                {"type": "image_url", "image_url": {"url": inline_png(448, 448)}},
+                second
+            ]}
+        ]})
+    }
+
+    fn glm_ctx(dir: &std::path::Path) -> Preprocessor {
+        let tokenizer = std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap();
+        let mut tokenizer: Value = serde_json::from_str(&tokenizer).unwrap();
+        for (id, content) in (257..).zip(["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"]) {
+            tokenizer["added_tokens"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": id, "content": content, "special": true, "single_word": false,
+                    "lstrip": false, "rstrip": false, "normalized": false
+                }));
+        }
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, tokenizer.to_string()).unwrap();
+        let template = concat!(
+            "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+            "{%- for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}",
+            "{% else %}{% for p in m.content %}{% if p.type == 'image' %}",
+            "<|begin_of_image|><|image|><|end_of_image|>{% elif p.type == 'text' %}{{ p.text }}",
+            "{% endif %}{% endfor %}{% endif %}{% endfor %}"
+        );
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            json!({ "chat_template": template }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            json!({
+                "model_type": "glm5_next",
+                "architectures": ["Glm5NextForConditionalGeneration"],
+                "image_token_id": 258
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("processor_config.json"),
+            json!({"image_processor": {
+                "image_processor_type": "Glm5NextImageProcessor",
+                "patch_size": 14,
+                "merge_size": 2,
+                "temporal_patch_size": 2,
+                "patch_expand_factor": 1,
+                "min_image_tokens": 16,
+                "max_image_tokens": 8000
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(path.to_str().unwrap().into());
+        Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            ctx.metrics,
+        )
+    }
+
+    fn prepare_image_chat(preprocessor: &Preprocessor, body: &Value) -> PreparedRequest {
+        let raw = body.to_string();
+        preprocessor
+            .openai(
+                None,
+                Some(&*planner(preprocessor)),
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                fields_of(&raw),
+                &HeaderMap::new(),
+                Bytes::from(raw),
+                true,
+                false,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn deepseek_image_chat_is_expanded_for_prefill_and_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let preprocessor = deepseek_ctx(dir.path());
+        let image = |url: String| json!({"type": "image_url", "image_url": {"url": url}});
+        let body = deepseek_chat(image(inline_png(1344, 669)));
+        let prompt = preprocessor
+            .tokenizers()
+            .encode_chat("stub-model", &body)
+            .unwrap();
+        assert_eq!(prompt.iter().filter(|&&id| id == 257).count(), 2);
+        let mut expanded = Vec::new();
+        let mut counts = [184, 530].into_iter();
+        for &id in &prompt {
+            let n = if id == 257 { counts.next().unwrap() } else { 1 };
+            expanded.extend(std::iter::repeat_n(id, n));
+        }
+        assert_eq!(expanded.len(), prompt.len() + 183 + 529);
+
+        let mut request = prepare_image_chat(&preprocessor, &body);
+        assert_eq!(
+            request.input_ids_forwarding,
+            Some(InputIdsForwarding::Forwarded)
+        );
+        assert_eq!(
+            request.tokens.as_ref().unwrap().ids.len(),
+            prompt.len() + 2 * crate::tokenizer::MEDIA_TAG_LEN
+        );
+        assert_eq!(request.input_token_count, expanded.len());
+        assert_eq!(request.sequence_token_count, expanded.len());
+        let (prefill, decode) = pd_bodies(&mut request);
+        let sent: Value = serde_json::from_slice(&prefill).unwrap();
+        assert_eq!(sent["input_ids"], json!(prompt));
+        assert_eq!(sent["messages"], body["messages"]);
+        assert_eq!(sent["bootstrap_room"], 7);
+        assert!(sent.get("image_sizes").is_none());
+
+        let decode = decode.unwrap();
+        assert_eq!(decode, reparsed_decode_body(&prefill, &request));
+        let decode: Value = serde_json::from_slice(&decode).unwrap();
+        let mut want = sent.clone();
+        want["input_ids"] = json!(expanded);
+        want["image_sizes"] = json!([[448, 448], [1344, 669]]);
+        want["messages"][1]["content"] = json!([{"type": "text", "text": "compare"}]);
+        assert_eq!(decode, want);
+    }
+
+    #[test]
+    fn deepseek_image_chat_the_router_cannot_plan_goes_as_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let preprocessor = deepseek_ctx(dir.path());
+        let image = |url: String| json!({"type": "image_url", "image_url": {"url": url}});
+        let mut detail = image(inline_png(1344, 669));
+        detail["image_url"]["detail"] = json!("low");
+        for second in [
+            image(inline_png(1, 65535)),
+            json!({"type": "file", "file": {"file_data": inline_png(1344, 669)}}),
+            detail,
+        ] {
+            let body = deepseek_chat(second);
+            let mut request = prepare_image_chat(&preprocessor, &body);
+            let (prefill, decode) = pd_bodies(&mut request);
+            let sent: Value = serde_json::from_slice(&prefill).unwrap();
+            assert!(sent.get("input_ids").is_none(), "{body}");
+            assert_eq!(sent["messages"], body["messages"]);
+            assert!(decode.is_none());
+        }
+    }
+
+    #[test]
+    fn declined_image_chat_routes_on_the_ids_of_the_render_it_declined() {
+        let image = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        let glm_chat = |second: Value| {
+            json!({"model": "stub-model", "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "compare"},
+                    image(&inline_png(448, 448)),
+                    second
+                ]}
+            ]})
+        };
+        let glm_dir = tempfile::tempdir().unwrap();
+        let deepseek_dir = tempfile::tempdir().unwrap();
+        let glm = glm_ctx(glm_dir.path());
+        let deepseek = deepseek_ctx(deepseek_dir.path());
+        let model = ModelId("stub-model".into());
+        let families = [
+            (
+                &glm,
+                [
+                    "data:image/png;base64,AAAA".to_string(),
+                    "data:image/png,raw".to_string(),
+                    inline_png(20000, 20000),
+                ]
+                .map(|url| glm_chat(image(&url))),
+            ),
+            (
+                &deepseek,
+                [
+                    "data:image/png;base64,AAAA".to_string(),
+                    inline_png(20000, 20000),
+                    inline_png(1, 65535),
+                ]
+                .map(|url| deepseek_chat(image(&url))),
+            ),
+        ];
+        for (preprocessor, cases) in families {
+            for body in cases {
+                let mut request = prepare_image_chat(preprocessor, &body);
+                let tokens = request.tokens.as_ref().unwrap();
+                let fallback =
+                    request_tokens_for(preprocessor.tokenizers(), &model, &body).unwrap();
+                assert_eq!(tokens.ids, fallback.ids, "{body}");
+                assert!(tokens.rendered_from_chat && fallback.rendered_from_chat);
+                assert_eq!(
+                    tokens
+                        .ids
+                        .iter()
+                        .filter(|&&id| id == crate::tokenizer::MEDIA_TAG_MARK)
+                        .count(),
+                    2,
+                    "{body}"
+                );
+                assert_eq!(request.input_token_count, tokens.ids.len());
+                assert_eq!(
+                    request.input_ids_forwarding,
+                    Some(InputIdsForwarding::IneligibleMultimodal)
+                );
+                let (prefill, decode) = pd_bodies(&mut request);
+                let sent: Value = serde_json::from_slice(&prefill).unwrap();
+                assert!(sent.get("input_ids").is_none(), "{body}");
+                assert_eq!(sent["messages"], body["messages"]);
+                assert!(decode.is_none());
+            }
+        }
+    }
+
     /// Only a whole output of at most one token may skip decode: a second
     /// token, a second sample or prompt, an unknown budget, or a route that
     /// generates nothing must keep the PD path.

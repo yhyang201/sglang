@@ -492,3 +492,234 @@ async fn fetch_image(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn image(url: &str) -> Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn chat(parts: Vec<Value>) -> Value {
+        json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": parts}
+            ]
+        })
+    }
+
+    fn deepseek_recipe() -> RemoteImageInlining {
+        sglang_processor::ChatFormatter::deepseek_v4(true, None)
+            .unwrap()
+            .remote_image_inlining()
+    }
+
+    #[test]
+    fn deepseek_recipe_inlines_only_what_it_accepts() {
+        let recipe = deepseek_recipe();
+        let jpeg = mime_from_content_type(Some("Image/JPEG; q=1")).unwrap();
+        assert!(recipe.allows_mime(&jpeg));
+        assert!(recipe.allows_mime(sniff_mime(b"RIFF\x24\0\0\0WEBPVP8 ")));
+        assert!(!recipe.allows_mime(sniff_mime(b"BM\x36\0\0\0")));
+        assert!(RemoteImageInlining::default().allows_mime(sniff_mime(b"BM\x36\0\0\0")));
+    }
+
+    #[tokio::test]
+    async fn deepseek_recipe_skips_an_overlong_url_before_fetching() {
+        let long = format!("https://example.com/{}", "a".repeat(8200));
+        let body = Bytes::from(chat(vec![image(&long)]).to_string());
+        assert_eq!(
+            inline(&body, &MediaFetchLimits::default(), deepseek_recipe())
+                .await
+                .err(),
+            Some("url_not_inlinable")
+        );
+    }
+
+    #[test]
+    fn eligible_chat_lists_every_remote_image() {
+        let body = chat(vec![
+            json!({"type": "text", "text": "compare"}),
+            image("https://example.com/a.png"),
+            image("data:image/png;base64,AAAA"),
+            image("http://example.com/b.jpg"),
+            image("https://example.com/a.png"),
+        ]);
+        assert_eq!(
+            remote_image_urls(&body, 256).unwrap(),
+            vec![
+                "https://example.com/a.png",
+                "http://example.com/b.jpg",
+                "https://example.com/a.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_keys_make_a_chat_ineligible() {
+        let detail = chat(vec![json!({
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/a.png", "detail": "high"}
+        })]);
+        assert!(remote_image_urls(&detail, 256).is_err());
+        let extra = chat(vec![json!({
+            "type": "image_url",
+            "image_url": {"url": "https://example.com/a.png"},
+            "uuid": "x"
+        })]);
+        assert!(remote_image_urls(&extra, 256).is_err());
+    }
+
+    #[test]
+    fn video_parts_make_a_chat_ineligible() {
+        let body = chat(vec![
+            image("https://example.com/a.png"),
+            json!({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}),
+        ]);
+        assert!(remote_image_urls(&body, 256).is_err());
+    }
+
+    #[test]
+    fn other_schemes_and_image_caps_are_ineligible() {
+        let file = chat(vec![
+            image("https://example.com/a.png"),
+            image("file:///etc/passwd"),
+        ]);
+        assert_eq!(remote_image_urls(&file, 256), Err("ineligible_url"));
+        let many = chat(vec![
+            image("https://example.com/a.png"),
+            image("data:image/png;base64,AA"),
+        ]);
+        assert_eq!(remote_image_urls(&many, 1), Err("too_many_images"));
+    }
+
+    #[test]
+    fn inline_only_chats_need_no_download() {
+        let body = chat(vec![
+            json!({"type": "text", "text": "see http://example.com"}),
+            image("data:image/png;base64,AAAA"),
+        ]);
+        assert_eq!(remote_image_urls(&body, 256), Err("no_remote_image"));
+        assert_eq!(
+            remote_image_urls(
+                &json!({"messages": [{"role": "user", "content": "hi"}]}),
+                256
+            ),
+            Err("no_remote_image")
+        );
+    }
+
+    #[test]
+    fn rewrite_replaces_each_remote_url() {
+        let mut body = chat(vec![
+            json!({"type": "text", "text": "https://example.com/a.png"}),
+            image("https://example.com/a.png"),
+            image("data:image/png;base64,AAAA"),
+            image("https://example.com/a.png"),
+        ]);
+        let data_urls = HashMap::from([(
+            "https://example.com/a.png".to_string(),
+            "data:image/png;base64,iVBO".to_string(),
+        )]);
+        rewrite_remote_images(&mut body, &data_urls);
+        assert_eq!(
+            body,
+            chat(vec![
+                json!({"type": "text", "text": "https://example.com/a.png"}),
+                image("data:image/png;base64,iVBO"),
+                image("data:image/png;base64,AAAA"),
+                image("data:image/png;base64,iVBO"),
+            ])
+        );
+        assert_eq!(remote_image_urls(&body, 256), Err("no_remote_image"));
+    }
+
+    #[test]
+    fn charges_return_to_the_budget_unless_kept() {
+        let budget = AtomicU64::new(10);
+        {
+            let mut charge = Charge::new(&budget);
+            assert!(charge.take(6));
+            assert!(!charge.take(5));
+            assert_eq!(charge.remaining(), 4);
+        }
+        assert_eq!(budget.load(Ordering::Acquire), 10);
+        let mut kept = Charge::new(&budget);
+        assert!(kept.take(7));
+        kept.keep();
+        assert_eq!(budget.load(Ordering::Acquire), 3);
+        let mut retried = Charge::new(&budget);
+        assert!(!retried.take(4));
+        assert!(retried.take(3));
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+        drop(retried);
+        assert_eq!(budget.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn data_url_is_standard_base64() {
+        let fetched = Fetched {
+            mime: "image/png".to_string(),
+            bytes: vec![0xfb, 0xff, 0x00],
+        };
+        assert_eq!(fetched.data_url(), "data:image/png;base64,+/8A");
+    }
+
+    #[test]
+    fn mime_comes_from_content_type_or_magic_bytes() {
+        assert_eq!(
+            mime_from_content_type(Some("Image/JPEG; charset=binary")).as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            mime_from_content_type(Some("application/octet-stream")),
+            None
+        );
+        assert_eq!(mime_from_content_type(None), None);
+        assert_eq!(sniff_mime(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), "image/png");
+        assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+        assert_eq!(sniff_mime(b"GIF89a\x01\x00"), "image/gif");
+        assert_eq!(sniff_mime(b"RIFF\x24\0\0\0WEBPVP8 "), "image/webp");
+        assert_eq!(sniff_mime(b"BM\x36\0\0\0"), "image/bmp");
+        assert_eq!(sniff_mime(b"<html>"), "application/octet-stream");
+    }
+
+    #[test]
+    fn literal_ip_hosts_must_be_public() {
+        for address in [
+            "http://127.0.0.1/a.png",
+            "http://10.0.0.1/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/a.png",
+            "http://[::ffff:127.0.0.1]/a.png",
+            "http://0x7f000001/a.png",
+        ] {
+            assert_eq!(check_url(address), Err("blocked_address"), "{address}");
+        }
+        for address in [
+            "https://8.8.8.8/a.png",
+            "https://example.com/a.png",
+            "http://localhost/a.png",
+        ] {
+            assert_eq!(check_url(address), Ok(()), "{address}");
+        }
+        assert_eq!(check_url("not a url"), Err("invalid_url"));
+    }
+
+    #[test]
+    fn byte_search_gates_parsing() {
+        assert!(mentions_remote_image(
+            br#"{"image_url":{"url":"https://example.com/a.png"}}"#
+        ));
+        assert!(!mentions_remote_image(
+            br#"{"image_url":{"url":"data:image/png;base64,aHR0cA=="}}"#
+        ));
+        assert!(!mentions_remote_image(
+            br#"{"content":"https://example.com"}"#
+        ));
+    }
+}

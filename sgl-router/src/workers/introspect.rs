@@ -920,6 +920,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_reads_router_image_expansion() {
+        for (body, want) in [
+            (json!({"router_image_expansion": true}), true),
+            (json!({"router_image_expansion": false}), false),
+            (json!({"router_image_expansion": "yes"}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.router_image_expansion, want, "{body}");
+        }
+        let (url, _shutdown) = spawn_fake_worker_with_model_info(
+            json!({}),
+            Some(json!({"served_model_name": "m", "router_image_expansion": true})),
+        )
+        .await;
+        assert!(!fast_introspector().fetch(&url).await.router_image_expansion);
+    }
+
+    #[tokio::test]
     async fn fetch_counts_dp_ranks() {
         for (body, want) in [
             (json!({"dp_size": 1, "attn_dp_size": 8}), 8),

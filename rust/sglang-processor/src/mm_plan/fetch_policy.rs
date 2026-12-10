@@ -48,3 +48,41 @@ impl Default for MediaFetchLimits {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn public(address: &str) -> bool {
+        is_public_address(address.parse().unwrap())
+    }
+
+    #[test]
+    fn private_and_special_addresses_are_not_public() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!public(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn global_addresses_are_public() {
+        for address in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(public(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn default_limits() {
+        let limits = MediaFetchLimits::default();
+        assert_eq!(limits.max_image_bytes, 20 * 1024 * 1024);
+        assert_eq!(limits.max_request_bytes, 64 * 1024 * 1024);
+        assert_eq!(limits.attempts, 4);
+    }
+}

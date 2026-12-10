@@ -52,6 +52,7 @@ _GENERATE_FIELDS = (
     "session_id",  # shared by a batch's items
     "text",
     "input_ids",
+    "image_sizes",
     "input_embeds",  # a skip name
     "image_data",
     "video_data",

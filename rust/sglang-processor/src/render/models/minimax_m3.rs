@@ -599,4 +599,85 @@ mod tests {
             );
         }
     }
+
+    const IMAGE_TEMPLATE: &str = "{% for m in messages %}{% if m.content is string %}{{ m.content }}\
+        {% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+        {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
+
+    fn image(url: &str) -> Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn render_images(
+        formatter: &ChatFormatter,
+        request: Value,
+    ) -> Result<(String, Vec<String>), TemplateError> {
+        formatter
+            .render_request_with_images(request, &HashMap::new())
+            .map(|(prompt, _, images)| (prompt.into_text(), images))
+    }
+
+    #[test]
+    fn images_render_in_placeholder_order() {
+        let formatter = checkpoint(IMAGE_TEMPLATE);
+        let request = json!({"messages": [
+            {"role": "user", "content": [image("a"), {"type": "text", "text": "x"}, image("b")]},
+            {"role": "assistant", "content": "y"},
+            {"role": "user", "content": [{"type": "text", "text": "z"}, image("c")]},
+        ]});
+        assert_eq!(
+            render_images(&formatter, request.clone()).unwrap(),
+            (
+                "]<]image[>[x]<]image[>[|y|z]<]image[>[|".to_owned(),
+                vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
+            )
+        );
+        assert!(matches!(
+            render(&formatter, request),
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+    }
+
+    #[test]
+    fn unrenderable_images_fall_back() {
+        let formatter = checkpoint(IMAGE_TEMPLATE);
+        let user = |content: Value| json!({"messages": [{"role": "user", "content": content}]});
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let requests = [
+            user(json!([image("a"), {"type": "video_url", "video_url": {"url": "v"}}])),
+            user(json!([{"type": "input_image", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": {}}])),
+            user(json!([image("a"), text("]<]image[>[")])),
+            user(json!([text("]<]image[>[")])),
+            user(json!([image("a"), {"type": "tool_reference", "tool_name": "f"}])),
+            json!({
+                "messages": [
+                    {"role": "user", "content": [image("a")]},
+                    {"role": "assistant", "content": "partial"},
+                ],
+                "continue_final_message": true,
+            }),
+        ];
+        for request in requests {
+            assert!(
+                matches!(
+                    render_images(&formatter, request.clone()),
+                    Err(TemplateError::NeedsRenderFallback { .. })
+                ),
+                "{request}"
+            );
+        }
+        let string_format = checkpoint("{% for m in messages %}{{ m.content }}|{% endfor %}");
+        assert!(matches!(
+            render_images(&string_format, user(json!([image("a")]))),
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+        let other = ChatFormatter::from_tokenizer_config(&json!({"chat_template": IMAGE_TEMPLATE}))
+            .unwrap();
+        assert!(matches!(
+            render_images(&other, user(json!([image("a")]))),
+            Err(TemplateError::NeedsRenderFallback { .. })
+        ));
+    }
 }

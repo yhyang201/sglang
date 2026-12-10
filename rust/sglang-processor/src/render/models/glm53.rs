@@ -367,4 +367,83 @@ mod tests {
             ChatFormatter::HuggingFace { .. }
         ));
     }
+
+    const IMAGE_TEMPLATE: &str = concat!(
+        "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+        "{%- for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}{% if p.type == 'image' %}",
+        "<|begin_of_image|><|image|><|end_of_image|>{% elif p.type == 'text' %}{{ p.text }}",
+        "{% endif %}{% endfor %}{% endif %}{% endfor %}"
+    );
+
+    fn image(url: &str) -> serde_json::Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn render_images(
+        request: serde_json::Value,
+    ) -> Result<(String, Vec<String>), crate::render::TemplateError> {
+        ChatFormatter::from_tokenizer_config(&json!({"chat_template": IMAGE_TEMPLATE}))
+            .unwrap()
+            .render_request_with_images(request, &std::collections::HashMap::new())
+            .map(|(prompt, _, images)| (prompt.into_text(), images))
+    }
+
+    #[test]
+    fn images_render_in_placeholder_order() {
+        let image_tokens = "<|begin_of_image|><|image|><|end_of_image|>";
+        let request = json!({"messages": [
+            {"role": "system", "content": [{"type": "text", "text": "s"}, image("a")]},
+            {"role": "user", "content": [image("b"), {"type": "text", "text": "x"}, image("c")]},
+        ]});
+        let (prompt, images) = render_images(request.clone()).unwrap();
+        assert_eq!(
+            prompt,
+            format!("<|system|>s{image_tokens}<|user|>{image_tokens}x{image_tokens}")
+        );
+        assert_eq!(images, ["a", "b", "c"]);
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": IMAGE_TEMPLATE}))
+                .unwrap();
+        assert!(matches!(
+            formatter.render_request(request, &std::collections::HashMap::new()),
+            Err(crate::render::TemplateError::NeedsRenderFallback { .. })
+        ));
+    }
+
+    #[test]
+    fn unrenderable_images_fall_back() {
+        let user = |content: serde_json::Value| json!({"messages": [{"role": "user", "content": content}]});
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let requests = [
+            user(json!([image("a"), {"type": "video_url", "video_url": {"url": "v"}}])),
+            user(json!([{"type": "input_image", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": "a"}])),
+            user(json!([image("a"), text("<|image|>")])),
+            user(json!([image("a"), text("<|video|>")])),
+            json!({"messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c", "content": [image("a")]},
+            ]}),
+            json!({
+                "messages": [
+                    {"role": "user", "content": [image("a")]},
+                    {"role": "assistant", "content": "partial"},
+                ],
+                "continue_final_message": true,
+            }),
+        ];
+        for request in requests {
+            assert!(
+                matches!(
+                    render_images(request.clone()),
+                    Err(crate::render::TemplateError::NeedsRenderFallback { .. })
+                ),
+                "{request}"
+            );
+        }
+    }
 }
