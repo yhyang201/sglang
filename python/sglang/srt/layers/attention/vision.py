@@ -4,6 +4,7 @@ import dataclasses
 import functools
 import math
 from functools import lru_cache, partial
+from itertools import groupby
 from typing import Any, Callable, List, Optional, Tuple
 
 import torch
@@ -401,34 +402,41 @@ class VisionSdpaAttention(nn.Module):
         seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
         return seq_lens or None
 
+    def _sdpa_batched(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bsz: int
+    ) -> torch.Tensor:
+        q, k, v = (
+            x.reshape(bsz, -1, self.num_heads, self.head_size).transpose(1, 2)
+            for x in (q, k, v)
+        )
+        output = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            dropout_p=self.dropout,
+            is_causal=False,
+            scale=self.scale,
+        )
+        return output.transpose(1, 2).reshape(-1, self.num_heads, self.head_size)
+
     def _sdpa_per_sequence(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
     ) -> torch.Tensor:
-        # [s, h, head_size] --> [1, h, s, head_size]
-        q, k, v = (
-            x.reshape(-1, self.num_heads, self.head_size).transpose(0, 1)[None]
-            for x in (q, k, v)
-        )
-        output = torch.cat(
-            [
-                F.scaled_dot_product_attention(
-                    qi,
-                    ki,
-                    vi,
-                    dropout_p=self.dropout,
-                    is_causal=False,
-                    scale=self.scale,
-                )
-                for qi, ki, vi in zip(
-                    q.split(seq_lens, dim=2),
-                    k.split(seq_lens, dim=2),
-                    v.split(seq_lens, dim=2),
-                )
-            ],
-            dim=2,
-        )
-        # [1, h, s, head_size] --> [s, h, head_size]
-        return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
+        if q.is_cuda:
+            runs = [(len(list(group)), n) for n, group in groupby(seq_lens)]
+        else:
+            runs = [(1, n) for n in seq_lens]
+        if len(runs) == 1:
+            return self._sdpa_batched(q, k, v, bsz=runs[0][0])
+
+        sizes = [count * n for count, n in runs]
+        outputs = [
+            self._sdpa_batched(qi, ki, vi, bsz=count)
+            for (count, _), qi, ki, vi in zip(
+                runs, q.split(sizes), k.split(sizes), v.split(sizes)
+            )
+        ]
+        return torch.cat(outputs)
 
     def forward(
         self,
