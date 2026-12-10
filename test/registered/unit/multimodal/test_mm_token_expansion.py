@@ -27,6 +27,8 @@ get_mm_processor -> TokenSpaceSGLangProcessor
   tokenizer + strategy -> served output; caller IDs never decoded
   --allowed-media-domains / max file size / timeout / local files -> the core's media URL policy
   adjacent images -> two offsets from mm_spans, not one scanned run
+  M-RoPE fallback -> none for a spec without M-RoPE, also for int item fields; else the strategy's
+  causal media prefix -> needs M-RoPE positions, unless the spec declares none
   equal features, different grids -> different item hashes
   finalize_cache_identities -> items already bound; identity unchanged
 """
@@ -42,6 +44,7 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
@@ -399,6 +402,232 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         self.assertEqual(item.identity, identity)
         self.assertIsNone(output.padded_input_ids)
 
+    def test_mrope_fallback_rebuilds_fields_unless_the_spec_has_no_mrope(self):
+        """A spec without M-RoPE answers the fallback with none, also for int item fields
+        a rebuild could not concatenate; by default the strategy gets the rebuilt fields."""
+
+        class _MropeStrategy(_ImageWidthStrategy):
+            mm_item_fields = {"pixel_values": Modality.IMAGE, "width": Modality.IMAGE}
+
+            def compute_mrope_positions(self, output):
+                return output["width"].tolist(), None
+
+        class _NoMropeSpec(TokenSpaceServingSpec):
+            uses_mrope_positions = False
+
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+
+        def items(width_of):
+            return [
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.ones(width, 1),
+                    offsets=[(start, start + width - 1)],
+                    model_specific_data={"width": width_of(width)},
+                )
+                for start, width in ((1, 2), (4, 3))
+            ]
+
+        input_ids = [1, IMAGE, IMAGE, 2, IMAGE, IMAGE, IMAGE]
+        # Int grids as legacy DeepSeek-V4.1 keeps n_vit_h and n_vit_w; tensors for M-RoPE.
+        for spec_class, width_of, positions in (
+            (_NoMropeSpec, int, (None, None)),
+            (
+                TokenSpaceServingSpec,
+                lambda width: torch.tensor([width]),
+                ([2, 3], None),
+            ),
+        ):
+            processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                _MropeStrategy, spec_class
+            )(None, server_args, _bare_tokenizer(), None)
+            self.addCleanup(processor.shutdown)
+            with self.subTest(spec=spec_class.__name__):
+                self.assertEqual(
+                    processor.compute_mrope_positions(input_ids, items(width_of)),
+                    positions,
+                )
+
+    def test_causal_media_prefix_needs_mrope_positions_only_from_an_mrope_spec(self):
+        """An M-RoPE spec attests a causal media prefix only with positions it derived;
+        a spec without M-RoPE has 1-D positions and attests it from its declaration."""
+
+        class _ImagePrefixSpec(TokenSpaceServingSpec):
+            causal_media_prefix_modalities = frozenset((Modality.IMAGE,))
+
+        class _NoMropeImagePrefixSpec(_ImagePrefixSpec):
+            uses_mrope_positions = False
+
+        class _NoMropeSpec(TokenSpaceServingSpec):
+            uses_mrope_positions = False
+
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+        for spec_class, expected in (
+            (_ImagePrefixSpec, False),
+            (_NoMropeImagePrefixSpec, True),
+            (_NoMropeSpec, False),
+        ):
+            processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                _ImageWidthStrategy, spec_class
+            )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
+            self.addCleanup(processor.shutdown)
+            output = asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
+                )
+            )
+            processor.finalize_cache_identities(output)
+            with self.subTest(spec=spec_class.__name__):
+                self.assertIs(output.causal_media_prefix, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_LOADER_OVERRIDES = {
+    "Glm5NextTokenSpaceProcessStrategy": {"gpu_image_decode": False},
+    "KimiK3TokenSpaceProcessStrategy": {"gpu_image_decode": False},
+    "QwenTokenSpaceProcessStrategy": {"pixel_values_in_model_dtype": False},
+}
+
+
+def _legacy_loader_defaults(processor_cls):
+    return {
+        "gpu_image_decode": processor_cls.gpu_image_decode,
+        "apply_exif_orientation": processor_cls.apply_exif_orientation,
+        "rgb_conversion": "smart" if processor_cls.smart_rgb_conversion else "convert",
+        "pixel_values_in_model_dtype": processor_cls.pixel_values_in_model_dtype,
+    }
+
+
+def _token_space_loader_defaults(strategy_class, serving_spec_class):
+    return {
+        "gpu_image_decode": strategy_class.gpu_image_decode,
+        "apply_exif_orientation": strategy_class.apply_exif_orientation,
+        "rgb_conversion": strategy_class.rgb_conversion,
+        "pixel_values_in_model_dtype": serving_spec_class.pixel_values_in_model_dtype,
+    }
+
+
+class TestStrategyMediaLoading(CustomTestCase):
+    def _processor(self, strategy_class):
+        processor = TokenSpaceProcessor.for_strategy(strategy_class)(
+            None,
+            _bare_tokenizer(),
+            processor_config=MultimodalProcessorConfig(mm_processor_worker_num=1),
+        )
+        self.addCleanup(processor.shutdown)
+        return processor
+
+    def test_strategy_loading_options_reach_the_loader(self):
+        seen = []
+
+        class _Recording(_ImageWidthStrategy):
+            def process_image(self, image, processor, preprocess_kwargs, **kwargs):
+                seen.append((image.mode, image.getpixel((0, 0))))
+                return super().process_image(
+                    image, processor, preprocess_kwargs, **kwargs
+                )
+
+        class _CpuNoExif(_Recording):
+            gpu_image_decode = False
+            apply_exif_orientation = False
+
+        class _Smart(_Recording):
+            rgb_conversion = "smart"
+
+        class _KeepAlpha(_Recording):
+            discard_alpha_channel = False
+
+        rgba = Image.new("RGBA", (4, 4), (200, 210, 220, 0))
+        rgba.putpixel((1, 1), (10, 20, 30, 255))
+        for strategy_class, decode, exif, expected in (
+            (_Recording, True, True, ("RGB", (200, 210, 220))),
+            (_CpuNoExif, False, False, ("RGB", (200, 210, 220))),
+            (_Smart, True, True, ("RGB", (255, 255, 255))),
+            (_KeepAlpha, True, True, ("RGBA", (200, 210, 220, 0))),
+        ):
+            seen.clear()
+            with (
+                self.subTest(strategy=strategy_class.__name__),
+                patch(
+                    "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
+                    return_value=(rgba.copy(), None),
+                ) as load_image,
+            ):
+                asyncio.run(
+                    self._processor(strategy_class).process(
+                        ["image"], input_ids=[1, IMAGE]
+                    )
+                )
+                load_image.assert_called_once_with(
+                    "image", decode, apply_exif_orientation=exif
+                )
+                self.assertEqual(seen, [expected])
+
+    def test_load_failures_keep_the_mixin_classification(self):
+        processor = self._processor(_ImageWidthStrategy)
+        with self.assertRaisesRegex(ValueError, "Error while loading image data"):
+            asyncio.run(
+                processor.process(["data:image/png;base64,AAAA"], input_ids=[1, IMAGE])
+            )
+
+        class _Broken(_ImageWidthStrategy):
+            def load_image(self, source):
+                raise KeyError("decoder state")
+
+        with self.assertRaisesRegex(RuntimeError, "Error while loading image data"):
+            asyncio.run(
+                self._processor(_Broken).process(["image"], input_ids=[1, IMAGE])
+            )
+
+    def test_strategies_keep_the_legacy_processor_loader_defaults(self):
+        from sglang.srt.managers.multimodal_processor import (
+            PROCESSOR_MAPPING,
+            import_processors,
+        )
+        from sglang.srt.multimodal.token_space_mm_process.registry import (
+            TOKEN_SPACE_SERVING_SPEC_MAPPING,
+            TOKEN_SPACE_STRATEGY_MAPPING,
+            register_token_space_models,
+        )
+
+        import_processors("sglang.srt.multimodal.processors")
+        register_token_space_models()
+        legacy = {
+            model_cls.__name__: cls for model_cls, cls in PROCESSOR_MAPPING.items()
+        }
+        for arch, strategy_class in TOKEN_SPACE_STRATEGY_MAPPING.items():
+            if arch not in legacy:
+                continue
+            expected = _legacy_loader_defaults(legacy[arch])
+            expected.update(_LOADER_OVERRIDES.get(strategy_class.__name__, {}))
+            with self.subTest(arch=arch):
+                self.assertEqual(
+                    _token_space_loader_defaults(
+                        strategy_class,
+                        TOKEN_SPACE_SERVING_SPEC_MAPPING.get(
+                            arch, TokenSpaceServingSpec
+                        ),
+                    ),
+                    expected,
+                )

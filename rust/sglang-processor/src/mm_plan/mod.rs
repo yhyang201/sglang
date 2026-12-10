@@ -184,3 +184,124 @@ impl WrappedImageTokens {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    pub(super) fn jpeg(width: u16, height: u16, orientation: u16) -> Vec<u8> {
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend(8u32.to_le_bytes());
+        tiff.extend(1u16.to_le_bytes());
+        tiff.extend(0x0112u16.to_le_bytes());
+        tiff.extend(3u16.to_le_bytes());
+        tiff.extend(1u32.to_le_bytes());
+        tiff.extend(orientation.to_le_bytes());
+        tiff.extend([0, 0]);
+        tiff.extend(0u32.to_le_bytes());
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(tiff);
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        bytes.extend((app1.len() as u16 + 2).to_be_bytes());
+        bytes.extend(app1);
+        bytes.extend([0xFF, 0xC0, 0, 17, 8]);
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(width.to_be_bytes());
+        bytes.extend([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        bytes.extend([0xFF, 0xD9]);
+        bytes
+    }
+
+    pub(super) fn minimax_spec() -> MinimaxM31ImageSpec {
+        MinimaxM31ImageSpec {
+            image_token_id: 200025,
+            image_start_token_id: 200024,
+            image_end_token_id: 200026,
+            patch_size: 14,
+            merge_size: 2,
+        }
+    }
+
+    pub(super) fn minimax_planner(image_size: ImageSizePolicy) -> ImagePlanner {
+        ImagePlanner::new(ImagePlanSpec::MinimaxM31(minimax_spec()), image_size).unwrap()
+    }
+
+    #[cfg(feature = "mm")]
+    pub(super) fn dynamo_planner(
+        spec: &serde_json::Value,
+        image_size: ImageSizePolicy,
+    ) -> Result<ImagePlanner, ProcessorError> {
+        let spec = dynamo_multimodal::registry::ProcessorSpec::try_from(spec.clone())
+            .map_err(|error| ProcessorError::Internal(error.to_string()))?;
+        ImagePlanner::new(
+            ImagePlanSpec::Dynamo(DynamoImageSpec::new(spec)?),
+            image_size,
+        )
+    }
+
+    #[test]
+    fn minimax_spec_expands_placeholders() {
+        let planner = minimax_planner(ImageSizePolicy::ExifOriented);
+        let image = png(448, 448);
+        let images = [ImageInput {
+            bytes: &image,
+            options: ImageOptions::default(),
+        }];
+        let planned = planner.plan_request(&[1, 200025, 2], &images).unwrap();
+        let mut want = vec![1, 200024];
+        want.extend(std::iter::repeat_n(200025, 256));
+        want.extend([200026, 2]);
+        assert_eq!(planned.input_ids, want);
+        assert_eq!(planned.images[0].plan.grid.unwrap().thw, [1, 32, 32]);
+        assert_eq!(planned.images[0].offset, (2, 257));
+    }
+
+    #[test]
+    fn a_minimax_spec_without_a_factor_is_an_error() {
+        for (patch_size, merge_size) in [(14, 0), (0, 2), (u32::MAX, 2)] {
+            let spec = MinimaxM31ImageSpec {
+                patch_size,
+                merge_size,
+                ..minimax_spec()
+            };
+            assert!(
+                ImagePlanner::new(
+                    ImagePlanSpec::MinimaxM31(spec),
+                    ImageSizePolicy::ExifOriented
+                )
+                .is_err(),
+                "{patch_size} {merge_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_plans_the_size_the_policy_selects() {
+        let rotated = jpeg(448, 224, 6);
+        let images = [ImageInput {
+            bytes: &rotated,
+            options: ImageOptions::default(),
+        }];
+        for (policy, height, width) in [
+            (ImageSizePolicy::ExifOriented, 448, 224),
+            (ImageSizePolicy::Stored, 224, 448),
+        ] {
+            let planner = minimax_planner(policy);
+            assert_eq!(planner.image_size(), policy);
+            assert_eq!(planner.image_token_id(), 200025);
+            let planned = planner.plan_request(&[200025], &images).unwrap();
+            assert_eq!(planned.images[0].plan.size, ImageSize { height, width });
+            assert_eq!(planned.images[0].plan.num_tokens, 128);
+        }
+    }
+}

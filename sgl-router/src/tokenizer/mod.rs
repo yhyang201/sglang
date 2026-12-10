@@ -567,6 +567,39 @@ impl TokenizerRegistry {
 }
 
 #[cfg(test)]
+pub(crate) fn minimax_model_dir(dir: &std::path::Path, architecture: &str) -> String {
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
+    for (id, content) in (257..).zip(["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["])
+    {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": id, "content": content, "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+    }
+    let tok = dir.join("tokenizer.json");
+    std::fs::write(&tok, tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::json!({"model_type": "minimax_m3_vl", "architectures": [architecture]})
+            .to_string(),
+    )
+    .unwrap();
+    let template = "{% for m in messages %}{% if m.content is string %}{{ m.content }}\
+        {% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+        {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": template }).to_string(),
+    )
+    .unwrap();
+    tok.to_str().unwrap().to_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -912,6 +945,42 @@ mod tests {
     }
 
     #[test]
+    fn inline_image_tag_follows_its_bytes_not_its_mime() {
+        let png = media_tag("data:image/png;base64,aGVsbG8=");
+        assert_eq!(png, media_tag("data:image/jpeg;base64,aGVsbG8="));
+        assert_eq!(png, content_tag(b"hello"));
+        assert_ne!(png, media_tag("data:image/png;base64,d29ybGQ="));
+        assert_eq!(png[0], MEDIA_TAG_MARK);
+        assert_eq!(
+            media_tag("data:image/png;base64,"),
+            [MEDIA_TAG_MARK, 0xaf13_49b9, 0xf5f9_a1a6]
+        );
+    }
+
+    #[test]
+    fn non_data_image_is_tagged_from_its_source() {
+        let url = "https://example.com/a.png";
+        assert_eq!(media_tag(url), content_tag(url.as_bytes()));
+        assert_ne!(media_tag(url), media_tag("https://example.com/b.png"));
+        let not_base64 = "data:image/png,aGVsbG8=";
+        assert_eq!(media_tag(not_base64), content_tag(not_base64.as_bytes()));
+        let malformed = "data:image/png;base64,!!";
+        assert_eq!(media_tag(malformed), content_tag(malformed.as_bytes()));
+        assert_eq!(media_tag(url)[0], MEDIA_TAG_MARK);
+    }
+
+    #[test]
+    fn digest_tag_reads_the_leading_digest_bytes() {
+        let digest = sglang_processor::mm_plan::content_digest(b"hello");
+        assert_eq!(digest_tag(&digest), content_tag(b"hello"));
+        let words = (
+            u32::from_str_radix(&digest[7..15], 16).unwrap(),
+            u32::from_str_radix(&digest[15..23], 16).unwrap(),
+        );
+        assert_eq!(digest_tag(&digest), [MEDIA_TAG_MARK, words.0, words.1]);
+    }
+
+    #[test]
     fn media_token_ids_come_from_added_tokens() {
         let json = serde_json::json!({"added_tokens": [
             {"id": 7, "content": "<｜begin▁of▁sentence｜>"},
@@ -919,6 +988,46 @@ mod tests {
         ]});
         assert_eq!(media_token_ids(&json), [128_815]);
         assert!(media_token_ids(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_image_planner_and_its_token_load_with_the_model_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg();
+        cfg.model.tokenizer_path = Some(minimax_model_dir(
+            dir.path(),
+            "MiniMaxM3SparseForConditionalGeneration",
+        ));
+        let reg = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        let planner = reg.image_planner(&cfg.model.id).unwrap();
+        assert_eq!(
+            planner.spec(),
+            &sglang_processor::mm_plan::ImagePlanSpec::MinimaxM31(
+                sglang_processor::mm_plan::MinimaxM31ImageSpec {
+                    image_token_id: 257,
+                    image_start_token_id: 258,
+                    image_end_token_id: 259,
+                    patch_size: 14,
+                    merge_size: 2,
+                }
+            )
+        );
+        assert_eq!(reg.media_token_ids(), [257]);
+        assert!(reg.image_planner("other-model").is_none());
+        let image = "data:image/png;base64,aGVsbG8=";
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": image}}
+        ]}]});
+        let routed = reg.encode_chat_for_routing(&cfg.model.id, &chat).unwrap();
+        let at = routed.iter().position(|&id| id == 257).unwrap();
+        assert_eq!(routed[at + 1..at + 1 + MEDIA_TAG_LEN], media_tag(image));
+
+        let dir = tempfile::tempdir().unwrap();
+        cfg.model.tokenizer_path = Some(minimax_model_dir(dir.path(), "MiniMaxText01ForCausalLM"));
+        let reg = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        assert!(reg.image_planner(&cfg.model.id).is_none());
+        assert!(reg.media_token_ids().is_empty());
     }
 
     #[test]

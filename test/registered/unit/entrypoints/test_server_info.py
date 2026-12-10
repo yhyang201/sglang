@@ -35,6 +35,10 @@ from sglang.srt.entrypoints import http_server
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
+)
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.server_args import ServerArgs
@@ -67,6 +71,8 @@ def _call_server_info_with(
     config_updates: dict | None = None,
     scheduler_info: dict | None = None,
     supports_inline_system: bool = False,
+    mm_processor=None,
+    collects_input_ids_images: bool = True,
 ) -> dict:
     """Invoke `http_server.server_info()` against a stub global state.
 
@@ -87,6 +93,7 @@ def _call_server_info_with(
         return internal_states or [{"max_req_input_len": 1024}]
 
     tokenizer_manager = _stub_tokenizer_manager(server_args, _fake_internal_state)
+    tokenizer_manager.mm_processor = mm_processor
     if scheduler_info is None:
         scheduler_info = {"max_req_len": 1030, "max_req_input_len": 1024}
     stub_state = SimpleNamespace(
@@ -102,7 +109,10 @@ def _call_server_info_with(
         published = True
         tokenizer_manager.record_config_updates("test", **config_updates)
     try:
-        chat = SimpleNamespace(supports_inline_system=supports_inline_system)
+        chat = SimpleNamespace(
+            supports_inline_system=supports_inline_system,
+            collects_input_ids_images=collects_input_ids_images,
+        )
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=chat))
         )
@@ -406,6 +416,42 @@ class TestServerInfoKvEventsField(CustomTestCase):
     # ----- unreachable endpoints ---------------------------------------
 
     # ----- bad scheduler context ---------------------------------------
+
+
+class TestServerInfoRouterImageExpansion(CustomTestCase):
+    def test_true_only_for_a_planning_token_space_processor_that_collects_images(
+        self,
+    ):
+        args = ServerArgs(model_path="dummy")
+
+        def token_space(router_image_expansion):
+            processor = TokenSpaceSGLangProcessor.__new__(TokenSpaceSGLangProcessor)
+            processor.router_image_expansion = router_image_expansion
+            return processor
+
+        legacy = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        for name, mm_processor, collects, expected in (
+            ("text-only", None, True, False),
+            ("legacy processor", legacy, True, False),
+            ("token space without planning", token_space(False), True, False),
+            ("chat dropping input_ids images", token_space(True), False, False),
+            ("token space with planning", token_space(True), True, True),
+        ):
+            with self.subTest(name):
+                info = _call_server_info_with(
+                    args,
+                    mm_processor=mm_processor,
+                    collects_input_ids_images=collects,
+                )
+                self.assertIs(info["router_image_expansion"], expected)
+        scheduler = SimpleNamespace(
+            server_args=args,
+            max_total_num_tokens=2048,
+            max_req_len=1030,
+            max_req_input_len=1024,
+        )
+        rust_launch = json.loads(rust_config._launch_server_info(scheduler))
+        self.assertIs(rust_launch["router_image_expansion"], False)
 
 
 class TestServerInfoControlPlaneUpdates(CustomTestCase):
