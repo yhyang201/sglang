@@ -4,7 +4,8 @@ import logging
 
 import torch
 
-from sglang.srt.multimodal.media_io import ImageData, VideoData
+from sglang.srt.multimodal.media_errors import media_load_error
+from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
@@ -131,6 +132,40 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             package_output=package_output,
         )
 
+    def _submit_mm_data_loading_tasks_simple(
+        self,
+        data_list,
+        modality,
+        audio_sample_rate,
+        discard_alpha_channel,
+        video_decode_device=None,
+    ):
+        return [
+            (
+                modality,
+                index,
+                self.io_executor.submit(
+                    self._load_item, data, modality, video_decode_device
+                ),
+            )
+            for index, data in enumerate(data_list or ())
+        ]
+
+    def _load_item(self, data, modality, video_decode_device):
+        try:
+            if modality == Modality.IMAGE:
+                return self.strategy.load_image(data)
+            if modality == Modality.VIDEO:
+                return self.strategy.load_video(
+                    data, video_decode_device=video_decode_device
+                )
+            return self.strategy.load_audio(data)
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            error, cause = media_load_error(ValueError, modality, data, e)
+        except Exception as e:
+            error, cause = media_load_error(RuntimeError, modality, data, e)
+        raise error from cause
+
     def _check_media_sources(self, image_data, video_data, audio_data):
         sources = {
             "image_data": image_data,
@@ -243,6 +278,26 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         expanded_input_ids = expand_token_placeholders(
             input_ids, mm_token_expansion_spec, mm_token_expansion_start_len
         )
+        output = self._located_output(
+            media_items=media_items,
+            media_features=media_features,
+            mm_token_expansion_spec=mm_token_expansion_spec,
+            expanded_input_ids=expanded_input_ids,
+            compute_mrope_positions=compute_mrope_positions,
+            processor=processor,
+        )
+        return output if package_output is None else package_output(output)
+
+    def _located_output(
+        self,
+        *,
+        media_items,
+        media_features,
+        mm_token_expansion_spec,
+        expanded_input_ids,
+        compute_mrope_positions,
+        processor,
+    ):
         mm_spans = self.strategy.locate_media(
             expanded_input_ids, media_items, mm_token_expansion_spec
         )
@@ -259,4 +314,36 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             if mrope_positions is not None:
                 output["mrope_positions"] = mrope_positions
                 output["mrope_position_delta"] = mrope_position_delta
-        return output if package_output is None else package_output(output)
+        return output
+
+    def plan_images(self, image_sizes):
+        options = self.strategy.resolve_media_options(self._processor)[Modality.IMAGE]
+        return [
+            self._plan_image(index, width, height, options)
+            for index, (width, height) in enumerate(image_sizes)
+        ]
+
+    def _plan_image(self, index, width, height, options):
+        try:
+            return self.strategy.plan_image(width, height, self._processor, **options)
+        except ValueError as e:
+            raise ValueError(f"image {index} ({width}x{height}): {e}") from e
+
+    def build_planned_output(
+        self, *, input_ids, image_plans, compute_mrope_positions=False
+    ):
+        media_items = [(Modality.IMAGE,)] * len(image_plans)
+        return self._located_output(
+            media_items=media_items,
+            media_features=self.strategy.merge_media(
+                media_items, [dict(plan.item_fields) for plan in image_plans]
+            ),
+            mm_token_expansion_spec={
+                self.strategy.mm_token_expansion_params["image_token_id"]: [
+                    list(plan.expansion) for plan in image_plans
+                ]
+            },
+            expanded_input_ids=list(input_ids),
+            compute_mrope_positions=compute_mrope_positions,
+            processor=self._processor,
+        )

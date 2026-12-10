@@ -38,12 +38,6 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
-from sglang.srt.multimodal.media_plan import (
-    QWEN_VL_MEDIA_PLAN_MODEL_TYPES,
-    expands_caller_input_ids,
-    media_loading_matches_plan,
-    qwen_vl_media_plan,
-)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -309,26 +303,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     @property
     def spatial_merge_size(self):
         return self._spatial_merge_size
-
-    def media_plan(self) -> Optional[dict[str, Any]]:
-        if (
-            type(self) is not QwenVLImageProcessor
-            or self.model_type not in QWEN_VL_MEDIA_PLAN_MODEL_TYPES
-            or not media_loading_matches_plan(self)
-            or not (
-                self.uses_media_artifacts_without_cache
-                or self.mm_preprocess_cache.enabled
-                or expands_caller_input_ids(self)
-            )
-        ):
-            return None
-        return qwen_vl_media_plan(
-            processor=self._processor,
-            hf_config=self.hf_config,
-            image_token_id=self.mm_tokens.image_token_id,
-            spatial_merge_size=self._spatial_merge_size,
-            image_config=self.image_config,
-        )
 
     def build_input_ids_with_timestamps(
         self, prompt, embeddings, img_grid_thw, video_grid_thw, video_timestamps

@@ -66,6 +66,10 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         from sglang.srt.multimodal.token_space_mm_process.processor import TokenSpaceProcessor
         from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
         from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import QwenTokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process.models.deepseek_v41 import DeepseekV41TokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process.models.glm5_next import Glm5NextTokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process.models.kimi_k3 import KimiK3TokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process.models.minimax_m3 import MiniMaxM3TokenSpaceProcessStrategy
         from sglang.srt.multimodal.media_io import ImageData
 
         import torch

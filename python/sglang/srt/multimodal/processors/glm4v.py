@@ -1,7 +1,7 @@
 import asyncio
 import json
 import math
-from typing import Any, List, Optional, Tuple, Union
+from typing import List, Tuple, Union
 
 import numpy as np
 import torch
@@ -15,11 +15,6 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
-from sglang.srt.multimodal.media_plan import (
-    expands_caller_input_ids,
-    glm5_next_media_plan,
-    media_loading_matches_plan,
-)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -561,25 +556,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             # Note: For GLM4v videos, it uses the video token before tokenization but uses image token after tokenization
             video_token_id=self.IM_TOKEN_ID,
         ).build(_processor)
-
-    def media_plan(self) -> Optional[dict[str, Any]]:
-        if (
-            type(self) is not Glm4vImageProcessor
-            or self.hf_config.model_type != "glm5_next"
-            or "Glm5NextForConditionalGeneration"
-            not in (self.hf_config.architectures or ())
-            or not media_loading_matches_plan(self)
-            or not expands_caller_input_ids(self)
-        ):
-            return None
-        plan = glm5_next_media_plan(
-            processor=self._processor,
-            hf_config=self.hf_config,
-            image_token_id=self.IM_TOKEN_ID,
-        )
-        if plan is None or plan["image"]["patch_expand_factor"] != 1:
-            return None
-        return plan
 
     def get_mm_item_offsets(
         self,
