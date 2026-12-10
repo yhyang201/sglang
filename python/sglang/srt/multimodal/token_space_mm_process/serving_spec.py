@@ -16,6 +16,9 @@ class TokenSpaceServingSpec:
     models: tuple[str, ...] = ()
     # Media IO threads when neither --mm-io-worker-num nor SGLANG_IO_WORKERS is set.
     auto_mm_io_worker_num: int = 4
+    # False for a model without M-RoPE: the scheduler's fallback then gets none
+    # without rebuilding the items.
+    uses_mrope_positions: bool = True
     # Whether appending media leaves earlier model inputs and positions unchanged.
     supports_causal_image_positions: bool = True
     # Modalities whose locally derived positions support causal media KV reuse.
@@ -23,6 +26,7 @@ class TokenSpaceServingSpec:
     # Device every medium of a video request preprocesses and decodes on, unless
     # mm_process_config sets video_preprocessing_device; None keeps the defaults.
     video_preprocessing_device: Optional[str] = None
+    pixel_values_in_model_dtype: bool = False
 
     def __init__(self, hf_config):
         self.hf_config = hf_config

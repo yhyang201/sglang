@@ -26,6 +26,18 @@ const RESERVED_KWARGS: &[&str] = &[
     "tools",
 ];
 
+const IMAGE_PLACEHOLDER: &str = "<|begin_of_image|><|image|><|end_of_image|>";
+
+const IMAGE_TOKENS: &[&str] = &["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"];
+
+const OTHER_MEDIA_TOKENS: &[&str] = &[
+    "<|begin_of_video|>",
+    "<|video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+];
+
 /// `template_detection._is_glm53`: GLM-4.5's prompt and tool-call format, with a
 /// `Reasoning Effort:` header in place of the `enable_thinking` toggle.
 pub(crate) fn is_glm53(template: &str) -> bool {
@@ -47,6 +59,7 @@ pub(crate) fn render(
     formatter: &PromptFormatter,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<String>>,
 ) -> Result<(String, String), RenderError> {
     let args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
@@ -55,9 +68,15 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(template_message)
+        .map(|message| template_message(message, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
+    let rendered_images = images.as_deref().map_or(0, Vec::len);
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    if rendered_images > 0 && !prefix.is_empty() {
+        return Err(RenderError::Declined(
+            "images with continue_final_message".into(),
+        ));
+    }
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -88,6 +107,19 @@ pub(crate) fn render(
             args,
         })
         .map_err(|error| format!("{error:#}"))?;
+    if images.is_some()
+        && (IMAGE_TOKENS
+            .iter()
+            .any(|token| prompt.matches(token).count() != rendered_images)
+            || prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images
+            || OTHER_MEDIA_TOKENS
+                .iter()
+                .any(|token| prompt.contains(token)))
+    {
+        return Err(RenderError::Declined(
+            "media tokens that do not match the images".into(),
+        ));
+    }
     Ok((prompt, prefix))
 }
 
@@ -166,7 +198,10 @@ fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
-fn template_message(message: Value) -> Result<Value, RenderError> {
+fn template_message(
+    message: Value,
+    mut images: Option<&mut Vec<String>>,
+) -> Result<Value, RenderError> {
     let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
@@ -183,6 +218,15 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
                 Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                Some("image_url") if message["role"] != "tool" => {
+                    let (Some(images), Some(url)) =
+                        (images.as_deref_mut(), part["image_url"]["url"].as_str())
+                    else {
+                        return Err(RenderError::Declined("GLM-5.3 media".into()));
+                    };
+                    images.push(url.to_owned());
+                    Ok(json!({"type": "image"}))
                 }
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })

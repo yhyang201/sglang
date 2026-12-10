@@ -4175,6 +4175,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "base64 0.22.1",
+ "blake3",
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-protocols",
@@ -4182,6 +4184,7 @@ dependencies = [
  "dynamo-tokenizers",
  "futures",
  "hf-hub",
+ "ipnet",
  "minijinja",
  "regex",
  "serde",

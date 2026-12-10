@@ -27,7 +27,19 @@ const RESERVED_KWARGS: &[&str] = &[
     "tools",
 ];
 
-const MEDIA_PARTS: &[&str] = &["image_url", "video_url", "audio_url", "input_audio"];
+const MEDIA_PARTS: &[&str] = &[
+    "image_url",
+    "input_image",
+    "video_url",
+    "audio_url",
+    "input_audio",
+];
+
+const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+const IMAGE_TOKENS: &[&str] = &["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
+
+const OTHER_MEDIA_TOKENS: &[&str] = &["<|video_pad|>", "<|vision_pad|>"];
 
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
@@ -62,6 +74,7 @@ pub(crate) fn render(
     content_parts: bool,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<String>>,
 ) -> Result<(String, String), RenderError> {
     let args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
@@ -70,9 +83,15 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| template_message(message, content_parts))
+        .map(|message| template_message(message, content_parts, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
+    let rendered_images = images.as_deref().map_or(0, Vec::len);
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    if rendered_images > 0 && !prefix.is_empty() {
+        return Err(RenderError::Declined(
+            "images with continue_final_message".into(),
+        ));
+    }
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
         return Err("System message must be at the beginning.".into());
@@ -81,7 +100,7 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages.iter().any(trims_unlike_python) {
+    if messages.iter().any(trims_unlike_python) || messages.iter().any(has_separator_in_parts) {
         return Err(RenderError::Declined(
             "text Python's trim strips unlike minijinja's".into(),
         ));
@@ -103,6 +122,19 @@ pub(crate) fn render(
             args,
         })
         .map_err(|error| format!("{error:#}"))?;
+    if images.is_some()
+        && (IMAGE_TOKENS
+            .iter()
+            .any(|token| prompt.matches(token).count() != rendered_images)
+            || prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images
+            || OTHER_MEDIA_TOKENS
+                .iter()
+                .any(|token| prompt.contains(token)))
+    {
+        return Err(RenderError::Declined(
+            "media tokens that do not match the images".into(),
+        ));
+    }
     Ok((prompt, prefix))
 }
 
@@ -196,7 +228,11 @@ pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, Stri
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
-fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
+fn template_message(
+    message: Value,
+    content_parts: bool,
+    mut images: Option<&mut Vec<String>>,
+) -> Result<Value, RenderError> {
     let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
@@ -208,10 +244,12 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
     let Some(parts) = message["content"].as_array() else {
         return Ok(message);
     };
-    if parts
-        .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
-    {
+    let takes_images = content_parts && images.is_some() && message["role"] != "tool";
+    if parts.iter().any(|part| {
+        let kind = part["type"].as_str().unwrap_or_default();
+        MEDIA_PARTS.contains(&kind)
+            && !(takes_images && kind == "image_url" && part["image_url"]["url"].is_string())
+    }) {
         return Err(RenderError::Declined("Qwen3.8 media".into()));
     }
     // Strings keep only text parts, parts lists also tool references; strings and a
@@ -222,6 +260,11 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
             Some("text") => Some(json!({"type": "text", "text": part["text"]})),
             Some("tool_reference") if content_parts => {
                 Some(json!({"type": "tool_reference", "name": part["name"]}))
+            }
+            Some("image_url") => {
+                let images = images.as_deref_mut()?;
+                images.push(part["image_url"]["url"].as_str()?.to_owned());
+                Some(json!({"type": "image"}))
             }
             _ => None,
         })
@@ -284,6 +327,16 @@ fn trims_unlike_python(message: &Value) -> bool {
         .filter_map(|key| message[*key].as_str())
         .map(str::trim)
         .any(|text| text.starts_with(separator) || text.ends_with(separator))
+}
+
+fn has_separator_in_parts(message: &Value) -> bool {
+    message["content"].as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["text"]
+                .as_str()
+                .is_some_and(|text| text.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)))
+        })
+    })
 }
 
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's

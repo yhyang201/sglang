@@ -912,6 +912,7 @@ async fn register_one(
     // path quiet, matching why its own progress message stays at `debug!`.
     let previous = registry.get(&spec.id);
     let previous_protocol = previous.as_ref().map(|w| w.protocol());
+    let previous_image_expansion = previous.as_ref().map(|w| w.router_image_expansion());
     let previous_inline_system = previous.map(|w| w.supports_inline_system());
     let cb = cfg.as_ref().and_then(|c| cb_config_for_spec(&spec, c));
     // The profile rides beside the spec rather than on it: `WorkerSpec` is the
@@ -923,6 +924,7 @@ async fn register_one(
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
+        router_image_expansion: info.router_image_expansion,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
@@ -946,6 +948,14 @@ async fn register_one(
             supports_inline_system = info.supports_inline_system,
             "/v1/messages keeps inline system turns in place only while every \
              worker of the model reports supports_inline_system",
+        );
+    }
+    if previous_image_expansion != Some(info.router_image_expansion) {
+        tracing::info!(
+            worker_url = %worker_url,
+            router_image_expansion = info.router_image_expansion,
+            "the router expands chat images only while every worker of the model reports \
+             router_image_expansion",
         );
     }
     if previous_protocol != Some(protocol) {

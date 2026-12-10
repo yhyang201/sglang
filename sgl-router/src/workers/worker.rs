@@ -55,6 +55,7 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    pub router_image_expansion: bool,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -66,6 +67,7 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            router_image_expansion: false,
         }
     }
 }
@@ -268,6 +270,7 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    router_image_expansion: bool,
 }
 
 impl Worker {
@@ -290,6 +293,7 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            router_image_expansion,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -322,6 +326,7 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            router_image_expansion,
         }
     }
 
@@ -337,6 +342,10 @@ impl Worker {
     /// itself, as reported by its `/server_info`.
     pub fn prefill_answers_alone(&self) -> bool {
         self.prefill_answers_alone
+    }
+
+    pub fn router_image_expansion(&self) -> bool {
+        self.router_image_expansion
     }
 
     pub fn services(&self) -> BTreeSet<String> {

@@ -1143,9 +1143,10 @@ class ChatCompletionRequest(PDRoutingFields):
     )
 
     # Pre-computed prompt token IDs: when provided, bypasses chat template
-    # tokenization entirely.  Messages are still used to derive stop tokens
-    # and tool_call_constraint.
+    # tokenization entirely.  Messages are still used to derive stop tokens,
+    # tool_call_constraint and, on a multimodal server, the images.
     input_ids: Optional[List[int]] = None
+    image_sizes: Optional[List[List[int]]] = None
 
     # For request id
     rid: Optional[Union[List[str], str]] = None

@@ -12,6 +12,8 @@ mod error;
 mod kimi_k3_format;
 #[cfg(feature = "mm")]
 mod mm;
+#[cfg(feature = "mm-plan")]
+pub mod mm_plan;
 mod model_files;
 #[cfg(feature = "openai")]
 pub mod openai;
@@ -50,9 +52,10 @@ pub use parser::{
 };
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,
-    TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
-    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany,
+    RemoteImageInlining, TemplateArgs, TemplateError, ThinkingTemplates, continues_final_message,
+    extract_images, extract_videos, load_chat_formatter, requested_effort, requested_thinking,
+    select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::ReasoningOptions;

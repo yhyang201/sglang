@@ -129,6 +129,42 @@ class DeepSeekRecipeChatEncodingAdapter:
         thinking: bool,
         image_data: list,
     ) -> list[int]:
+        body, task_prefix = self._chat_body(
+            request=request, tools=tools, thinking=thinking
+        )
+        image_urls = []
+        prompt_ids = self._encode(
+            body,
+            effort=request.reasoning_effort,
+            task=request.task,
+            image_urls=image_urls,
+        )
+        image_data.extend(ImageData(url=url) for url in image_urls)
+        if task_prefix:
+            prompt_ids += self.deepseek_recipe.encode_text(task_prefix)
+        return prompt_ids
+
+    def message_images(
+        self,
+        *,
+        request: ChatCompletionRequest,
+        tools: Optional[list[dict]],
+        thinking: bool,
+    ) -> list[ImageData]:
+        body, _ = self._chat_body(request=request, tools=tools, thinking=thinking)
+        budget = self._apply_effort(body, effort=request.reasoning_effort)
+        conversation = self.deepseek_recipe.convert(body, effort_budget=budget)
+        return [
+            ImageData(url=url) for url in self.deepseek_recipe.image_urls(conversation)
+        ]
+
+    def _chat_body(
+        self,
+        *,
+        request: ChatCompletionRequest,
+        tools: Optional[list[dict]],
+        thinking: bool,
+    ) -> tuple[dict[str, Any], Optional[str]]:
         # The wire request: the handler's message dumps carry None for unset fields.
         wire = request.model_dump(exclude_unset=True, by_alias=True, mode="json")
         wire_messages = _null_content_as_empty(wire["messages"])
@@ -164,17 +200,7 @@ class DeepSeekRecipeChatEncodingAdapter:
                 for tool in tools
             ]
         body = {key: value for key, value in body.items() if value is not None}
-        image_urls = []
-        prompt_ids = self._encode(
-            body,
-            effort=request.reasoning_effort,
-            task=request.task,
-            image_urls=image_urls,
-        )
-        image_data.extend(ImageData(url=url) for url in image_urls)
-        if task_prefix:
-            prompt_ids += self.deepseek_recipe.encode_text(task_prefix)
-        return prompt_ids
+        return body, task_prefix
 
     def encode_native(
         self,
@@ -238,12 +264,18 @@ class DeepSeekRecipeChatEncodingAdapter:
         task: Optional[str] = None,
         image_urls: Optional[list[str]] = None,
     ) -> list[int]:
-        tier, budget = self._effort(effort)
-        if budget is None and tier is not None:
-            body["reasoning_effort"] = tier
+        budget = self._apply_effort(body, effort=effort)
         return self.deepseek_recipe.encode(
             body, task=task, effort_budget=budget, image_urls=image_urls
         )
+
+    def _apply_effort(
+        self, body: dict[str, Any], *, effort: Union[str, int, float, None]
+    ) -> Optional[int]:
+        tier, budget = self._effort(effort)
+        if budget is None and tier is not None:
+            body["reasoning_effort"] = tier
+        return budget
 
     def _effort(
         self, effort: Union[str, int, float, None]

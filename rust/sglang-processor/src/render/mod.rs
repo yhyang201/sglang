@@ -23,7 +23,9 @@ mod thinking;
 use self::legacy::LegacyFormatter;
 use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
-pub use self::media::{extract_images, extract_videos};
+#[cfg(feature = "tokenizer")]
+use self::media::has_media_parts;
+pub use self::media::{RemoteImageInlining, extract_images, extract_videos};
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
@@ -228,7 +230,7 @@ impl ChatFormatter {
                     .map_err(RenderError::Failed)
             }
             ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
+                render_glm53(formatter, request, default_kwargs, None).map(text)
             }
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
@@ -243,13 +245,14 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                None,
             )
             .map(text),
             ChatFormatter::Qwen38 {
                 formatter,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs).map(text),
+            } => render_qwen38(formatter, *content_parts, request, default_kwargs, None).map(text),
             ChatFormatter::Step3p5 {
                 formatter,
                 content_parts,
@@ -265,10 +268,48 @@ impl ChatFormatter {
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(|error| match error {
-            RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-            RenderError::Failed(message) => TemplateError::Renderer { message },
-        })
+        .map_err(template_error)
+    }
+
+    pub fn render_request_with_images(
+        &self,
+        request: Value,
+        default_kwargs: &HashMap<String, Value>,
+    ) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError> {
+        let mut images = Vec::new();
+        let (prompt, prefix) = match self {
+            ChatFormatter::Glm53(formatter) => {
+                render_glm53(formatter, request, default_kwargs, Some(&mut images))
+            }
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                xml_arguments,
+                content_parts,
+                message_context,
+            } => render_minimax_m3(
+                formatter,
+                *xml_arguments,
+                *content_parts,
+                message_context,
+                request,
+                default_kwargs,
+                Some(&mut images),
+            ),
+            ChatFormatter::Qwen38 {
+                formatter,
+                content_parts,
+                ..
+            } => render_qwen38(
+                formatter,
+                *content_parts,
+                request,
+                default_kwargs,
+                Some(&mut images),
+            ),
+            _ => Err(RenderError::Declined("this formatter's images".into())),
+        }
+        .map_err(template_error)?;
+        Ok((RenderedPrompt::text(prompt), prefix, images))
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
@@ -330,6 +371,55 @@ impl ChatFormatter {
                 })
             });
         Some(encoded.map_err(|message| TemplateError::Renderer { message }))
+    }
+
+    #[cfg(feature = "tokenizer")]
+    pub fn encode_chat_request_with_images(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        tokenizer: &dyn crate::TextTokenizer,
+    ) -> Option<Result<EncodedPrompt, crate::ProcessorError>> {
+        if !has_media_parts(request) {
+            return None;
+        }
+        if let Some(encoded) = self.encode_multimodal_request(request.clone(), default_kwargs) {
+            return Some(
+                encoded.map_err(|error| crate::ProcessorError::InvalidRequest(error.to_string())),
+            );
+        }
+        let (prompt, continuation, images) = self
+            .render_request_with_images(request.clone(), default_kwargs)
+            .ok()?;
+        let segments = prompt
+            .encode_segments()
+            .unwrap_or_else(|| vec![dynamo_tokenizers::EncodeSegment::new(prompt.as_str(), true)]);
+        let encoded = tokenizer
+            .encode_chat(&segments, &continuation)
+            .and_then(|ids| {
+                ids.into_iter()
+                    .map(|id| {
+                        u32::try_from(id).map_err(|_| {
+                            crate::ProcessorError::Tokenize(format!("negative token id {id}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map(|ids| EncodedPrompt {
+                text: prompt.into_text() + &continuation,
+                ids,
+                images,
+            });
+        Some(encoded)
+    }
+
+    pub fn remote_image_inlining(&self) -> RemoteImageInlining {
+        match self {
+            ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
+                RemoteImageInlining::DEEPSEEK_RECIPE
+            }
+            _ => RemoteImageInlining::default(),
+        }
     }
 
     /// The template's stop strings — Python `Conversation.stop_str`
@@ -511,6 +601,13 @@ pub(crate) enum RenderError {
     Declined(String),
     /// An invalid request, or one the template rejects.
     Failed(String),
+}
+
+fn template_error(error: RenderError) -> TemplateError {
+    match error {
+        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
+        RenderError::Failed(message) => TemplateError::Renderer { message },
+    }
 }
 
 impl From<String> for RenderError {

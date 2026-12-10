@@ -293,7 +293,7 @@ async fn dispatch_once<T: Transport>(
         routed_dp_rank: None,
         disagg_prefill_dp_rank: None,
     };
-    let body = request.outgoing_body(
+    let (body, decode_body) = request.outgoing_body(
         &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
         engine_rid.as_deref(),
@@ -368,7 +368,7 @@ async fn dispatch_once<T: Transport>(
             let decode_leg = Leg::new(
                 dp_aware,
                 headers,
-                &body,
+                decode_body.as_ref().unwrap_or(&body),
                 &additions,
                 decode_rank,
                 prefill_rank,

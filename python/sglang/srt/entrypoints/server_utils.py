@@ -201,7 +201,12 @@ def _configure_uvicorn_access_log_filter(
             filters_list.append(filter_name)
 
 
-def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, Any]:
+def build_server_info(
+    server_args,
+    scheduler_info: Dict[str, Any],
+    *,
+    router_image_expansion: bool = False,
+) -> Dict[str, Any]:
     """Build server metadata shared by HTTP and native gRPC.
 
     Callers add transport-specific fields and serialize the result.
@@ -215,7 +220,20 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     result["prefill_answers_alone"] = (
         server_args.disaggregation_transfer_backend != "fake"
     )
+    result["router_image_expansion"] = router_image_expansion
     return result
+
+
+def router_image_expansion(*, mm_processor, collects_input_ids_images: bool) -> bool:
+    from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+        TokenSpaceSGLangProcessor,
+    )
+
+    return (
+        collects_input_ids_images
+        and isinstance(mm_processor, TokenSpaceSGLangProcessor)
+        and mm_processor.router_image_expansion
+    )
 
 
 def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:

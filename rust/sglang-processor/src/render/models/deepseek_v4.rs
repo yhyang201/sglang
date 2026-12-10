@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use deepseek_recipe::openai::ChatCompletionRequest;
 use deepseek_recipe::request::{ConversationRequest, ConversionOptions, ProtocolRequest};
-use deepseek_recipe_core::multimodal::ImageSource;
+use deepseek_recipe_core::multimodal::{ImageMediaType, ImageSource, MAX_IMAGE_URL_LEN};
 use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::v4::dsv4::DeepseekV4Encoding;
@@ -180,6 +180,14 @@ pub(crate) fn render(
         segments.push(RenderedSegment::new(prefix, true));
     }
     Ok((RenderedPrompt::segmented(segments), images))
+}
+
+pub(crate) fn inlines_image_url(url: &str) -> bool {
+    url.len() <= MAX_IMAGE_URL_LEN
+}
+
+pub(crate) fn inlines_image_mime(mime: &str) -> bool {
+    ImageMediaType::from_mime(mime).is_some()
 }
 
 /// `DeepSeekRecipe.parse_start`: where output parsing begins after the prompt

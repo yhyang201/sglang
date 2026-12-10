@@ -65,9 +65,9 @@ FROM rust:${RUST_VERSION}-${DEBIAN_VERSION} AS builder
 # needs the aws-lc-fips-sys toolchain (cmake, Go for the delocator, clang).
 ARG CARGO_FEATURES=""
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && apt-get install -y --no-install-recommends protobuf-compiler cmake \
     && case ",${CARGO_FEATURES}," in \
-         *,fips,*) apt-get install -y --no-install-recommends cmake golang-go clang libclang-dev ;; \
+         *,fips,*) apt-get install -y --no-install-recommends golang-go clang libclang-dev ;; \
        esac \
     && rm -rf /var/lib/apt/lists/* \
     && cargo install cargo-chef --locked --version ^0.1
