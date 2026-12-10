@@ -313,15 +313,3 @@ def with_exact_gpu_image_preprocess(processor):
     processor = copy.copy(processor)
     processor.image_processor = image_processor
     return processor
-
-
-def hf_image_processor_class(image_processor) -> type:
-    image_processor_class = type(image_processor)
-    return next(
-        (
-            hf_class
-            for hf_class, exact_class in _EXACT_CLASSES.items()
-            if exact_class is image_processor_class
-        ),
-        image_processor_class,
-    )

@@ -31,10 +31,14 @@ import msgspec.structs
 
 from sglang.srt.arg_groups.validation_hook import check_load_publish_args
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
-from sglang.srt.entrypoints import http_server, server_utils
+from sglang.srt.entrypoints import http_server
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
+)
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.server_args import ServerArgs
@@ -58,7 +62,6 @@ def _stub_tokenizer_manager(
     tokenizer_manager.served_model_name = server_args.served_model_name
     tokenizer_manager.startup_time = None
     tokenizer_manager.get_internal_state = get_internal_state
-    tokenizer_manager.mm_processor = None
     return tokenizer_manager
 
 
@@ -68,6 +71,8 @@ def _call_server_info_with(
     config_updates: dict | None = None,
     scheduler_info: dict | None = None,
     supports_inline_system: bool = False,
+    mm_processor=None,
+    collects_input_ids_images: bool = True,
 ) -> dict:
     """Invoke `http_server.server_info()` against a stub global state.
 
@@ -88,6 +93,7 @@ def _call_server_info_with(
         return internal_states or [{"max_req_input_len": 1024}]
 
     tokenizer_manager = _stub_tokenizer_manager(server_args, _fake_internal_state)
+    tokenizer_manager.mm_processor = mm_processor
     if scheduler_info is None:
         scheduler_info = {"max_req_len": 1030, "max_req_input_len": 1024}
     stub_state = SimpleNamespace(
@@ -103,7 +109,10 @@ def _call_server_info_with(
         published = True
         tokenizer_manager.record_config_updates("test", **config_updates)
     try:
-        chat = SimpleNamespace(supports_inline_system=supports_inline_system)
+        chat = SimpleNamespace(
+            supports_inline_system=supports_inline_system,
+            collects_input_ids_images=collects_input_ids_images,
+        )
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=chat))
         )
@@ -383,54 +392,6 @@ class TestModelInfoTransportParity(CustomTestCase):
         self.assertEqual(rust_body, python_body)
 
 
-class TestModelInfoMediaPlan(CustomTestCase):
-    def _model_info(self, mm_processor):
-        server_args = ServerArgs(model_path="dummy")
-        tokenizer_manager = _stub_tokenizer_manager(server_args)
-        tokenizer_manager.model_config = SimpleNamespace(
-            context_len=2048,
-            vocab_size=1000,
-            is_multimodal=True,
-            is_image_understandable_model=True,
-            is_audio_understandable_model=False,
-            hf_config=SimpleNamespace(model_type="test", architectures=["Test"]),
-            embedding_model_spec=None,
-            get_default_sampling_params=lambda: {},
-        )
-        tokenizer_manager.is_generation = True
-        tokenizer_manager.mm_processor = mm_processor
-        prior_state = http_server.get_global_state()
-        http_server.set_global_state(
-            SimpleNamespace(tokenizer_manager=tokenizer_manager)
-        )
-        publish(server_args, role="tokenizer")
-        try:
-            return json.loads(json.dumps(asyncio.run(http_server.model_info())))
-        finally:
-            http_server._global_state = prior_state
-            reset_context()
-
-    def test_published_plan_is_reported(self):
-        plan = {"image": {"family": "qwen_vl"}, "decode_needs_media": True}
-        processor = SimpleNamespace(media_plan=lambda: plan)
-        self.assertEqual(self._model_info(processor)["media_plan"], plan)
-
-    def test_processor_without_the_hook_reports_null(self):
-        self.assertIsNone(self._model_info(SimpleNamespace())["media_plan"])
-        self.assertIsNone(self._model_info(None)["media_plan"])
-
-    def test_failing_hook_reports_null_and_warns_once(self):
-        class Failing:
-            def media_plan(self):
-                raise KeyError("image_token_id")
-
-        server_utils._MEDIA_PLAN_FAILURES.discard(Failing.__qualname__)
-        with self.assertLogs(server_utils.logger, level="WARNING") as logs:
-            self.assertIsNone(self._model_info(Failing())["media_plan"])
-            self.assertIsNone(self._model_info(Failing())["media_plan"])
-        self.assertEqual(len(logs.records), 1)
-
-
 class TestServerInfoKvEventsField(CustomTestCase):
     """The new `kv_events` field is wired correctly across the full
     `_build_kv_events_block` input matrix.
@@ -455,6 +416,42 @@ class TestServerInfoKvEventsField(CustomTestCase):
     # ----- unreachable endpoints ---------------------------------------
 
     # ----- bad scheduler context ---------------------------------------
+
+
+class TestServerInfoRouterImageExpansion(CustomTestCase):
+    def test_true_only_for_a_planning_token_space_processor_that_collects_images(
+        self,
+    ):
+        args = ServerArgs(model_path="dummy")
+
+        def token_space(router_image_expansion):
+            processor = TokenSpaceSGLangProcessor.__new__(TokenSpaceSGLangProcessor)
+            processor.router_image_expansion = router_image_expansion
+            return processor
+
+        legacy = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        for name, mm_processor, collects, expected in (
+            ("text-only", None, True, False),
+            ("legacy processor", legacy, True, False),
+            ("token space without planning", token_space(False), True, False),
+            ("chat dropping input_ids images", token_space(True), False, False),
+            ("token space with planning", token_space(True), True, True),
+        ):
+            with self.subTest(name):
+                info = _call_server_info_with(
+                    args,
+                    mm_processor=mm_processor,
+                    collects_input_ids_images=collects,
+                )
+                self.assertIs(info["router_image_expansion"], expected)
+        scheduler = SimpleNamespace(
+            server_args=args,
+            max_total_num_tokens=2048,
+            max_req_len=1030,
+            max_req_input_len=1024,
+        )
+        rust_launch = json.loads(rust_config._launch_server_info(scheduler))
+        self.assertIs(rust_launch["router_image_expansion"], False)
 
 
 class TestServerInfoControlPlaneUpdates(CustomTestCase):

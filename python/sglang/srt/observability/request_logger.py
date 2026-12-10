@@ -307,7 +307,7 @@ class RequestLogger:
                 skip_names = {
                     "text",
                     "input_ids",
-                    "expected_input_ids",
+                    "image_sizes",
                     "input_embeds",
                     "image_data",
                     "audio_data",
@@ -321,7 +321,7 @@ class RequestLogger:
                 skip_names = {
                     "text",
                     "input_ids",
-                    "expected_input_ids",
+                    "image_sizes",
                     "input_embeds",
                     "image_data",
                     "audio_data",

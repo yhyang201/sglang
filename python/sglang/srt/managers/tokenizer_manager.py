@@ -104,7 +104,6 @@ from sglang.srt.managers.embedding_truncation import (
     embedding_input_token_limit,
     truncate_embedding_input,
 )
-from sglang.srt.managers.expected_input_ids import verify_expected_input_ids
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -174,6 +173,7 @@ from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
+from sglang.srt.multimodal.elided_media import ElidedImageRebuilder
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.token_space_mm_process.registry import (
@@ -778,6 +778,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.init_disaggregation(
             start_pd_bootstrap_service=self.tokenizer_ipc_name is None
         )
+        self.init_elided_image_rebuilder()
 
         # Init metric collector and watchdog
         self.init_metric_collector_watchdog()
@@ -1060,6 +1061,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if get_lora().lora_paths is not None:
             for lora_ref in get_lora().lora_paths:
                 self.lora_ref_cache[lora_ref.lora_name] = lora_ref
+
+    def init_elided_image_rebuilder(self) -> None:
+        self.elided_image_rebuilder = ElidedImageRebuilder(
+            mm_processor=self.mm_processor,
+            disaggregation_mode=self.disaggregation_mode,
+        )
 
     def init_disaggregation(self, *, start_pd_bootstrap_service: bool = True):
         # PD Disaggregation
@@ -1643,13 +1650,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     await self.mm_processor.hash_executor.set_pad_values(
                         mm_inputs.mm_items
                     )
+        elif isinstance(obj, GenerateReqInput) and obj.image_sizes is not None:
+            mm_inputs = self.elided_image_rebuilder.rebuild(
+                input_ids=input_ids if obj.input_embeds is None else None,
+                image_sizes=obj.image_sizes,
+            )
         else:
             mm_inputs = None
-
-        if isinstance(obj, GenerateReqInput):
-            verify_expected_input_ids(
-                expected_input_ids=obj.expected_input_ids, input_ids=input_ids
-            )
 
         input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
             obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
@@ -2495,10 +2502,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     else None
                 ),
             )
-            if isinstance(req, GenerateReqInput):
-                verify_expected_input_ids(
-                    expected_input_ids=req.expected_input_ids, input_ids=input_ids
-                )
             self._validate_one_request(req, input_ids)
             tokenized_objs.append(
                 self._create_tokenized_object(

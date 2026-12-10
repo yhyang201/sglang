@@ -521,7 +521,6 @@ class Req(ReqDllmMixin):
 
         # For multimodal inputs
         self.multimodal_inputs: Optional[MultimodalInputs] = None
-        self.media_elided_identity: Optional[Tuple[Any, ...]] = None
         # Raw client ids are not range-checked and may hold sentinel ids without media.
         self.bind_multimodal_cache_namespace()
         # Pre-computed multimodal prompt token counts; populated on the prefill
@@ -843,7 +842,6 @@ class Req(ReqDllmMixin):
         """A rebootstrap recomputes the KV from token ids alone."""
         return (
             self.multimodal_inputs is None
-            and self.media_elided_identity is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
             # The replayed payload has no block boundaries, so its KV would be causal.
@@ -966,10 +964,6 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs.merge(image_inputs)
         self.bind_multimodal_cache_namespace(cache_page_size=cache_page_size)
 
-    def mark_media_elided(self, identity: Tuple[Any, ...]) -> None:
-        self.media_elided_identity = identity
-        self.bind_multimodal_cache_namespace()
-
     def _plain_cache_salt(self) -> Optional[str]:
         # Caller-supplied salts must stay outside the cache-only token domain.
         salt = self._user_cache_salt
@@ -988,9 +982,7 @@ class Req(ReqDllmMixin):
         self.mm_cache_proof = None
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
-        if self.media_elided_identity is not None:
-            identities = (self.media_elided_identity,)
-        elif items and (
+        if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
             or self.session_id is not None

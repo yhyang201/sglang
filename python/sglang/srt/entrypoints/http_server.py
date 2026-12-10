@@ -142,6 +142,7 @@ from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
     build_model_info_fields,
     build_server_info,
+    router_image_expansion,
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
@@ -896,7 +897,6 @@ async def model_info():
         **build_model_info_fields(
             _global_state.tokenizer_manager.model_config,
             _global_state.tokenizer_manager.server_args,
-            mm_processor=_global_state.tokenizer_manager.mm_processor,
         ),
     }
     return msgspec_to_builtins(result)
@@ -934,7 +934,14 @@ async def server_info(request: Request):
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
-                **build_server_info(server_args, _global_state.scheduler_info),
+                **build_server_info(
+                    server_args,
+                    _global_state.scheduler_info,
+                    router_image_expansion=router_image_expansion(
+                        mm_processor=_global_state.tokenizer_manager.mm_processor,
+                        collects_input_ids_images=request.app.state.openai_serving_chat.collects_input_ids_images,
+                    ),
+                ),
                 "startup_time": _global_state.tokenizer_manager.startup_time,
                 "internal_states": internal_states,
                 "version": __version__,

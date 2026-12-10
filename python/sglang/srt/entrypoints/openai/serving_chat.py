@@ -84,6 +84,9 @@ from sglang.srt.entrypoints.openai.protocol import (
     TopLogprob,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
+    DeepSeekRecipeChatEncodingAdapter,
+)
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
@@ -163,6 +166,14 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+
+
+def _has_non_text_parts(request: ChatCompletionRequest) -> bool:
+    return any(
+        isinstance(message.content, list)
+        and any(part.type != "text" for part in message.content)
+        for message in request.messages
+    )
 
 
 class _ClosingStreamingResponse(StreamingResponse):
@@ -1421,7 +1432,7 @@ class OpenAIServingChat(OpenAIServingBase):
             video_max_dynamic_patch=vid_max_dynamic_patch,
             max_dynamic_patch=request.max_dynamic_patch,
             use_audio_in_video=request.use_audio_in_video,
-            expected_input_ids=request.expected_input_ids,
+            image_sizes=request.image_sizes,
             return_prompt_token_ids=(
                 request.return_prompt_token_ids
                 or request.return_token_ids
@@ -1949,11 +1960,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_call_constraint = ("structural_tag", tag)
 
         # When input_ids are provided, skip template tokenization entirely;
-        # only stop tokens and tool_call_constraint are needed.
+        # only stop tokens, tool_call_constraint and the messages' images are needed.
         if request.input_ids is not None:
             image_data = request._input_image_data
-            if image_data is None and is_multimodal and self._renders_with_jinja():
-                image_data = self._collect_message_images(request) or None
+            if image_data is None and is_multimodal:
+                image_data = self._collect_input_ids_images(request, tools) or None
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
@@ -2096,12 +2107,33 @@ class OpenAIServingChat(OpenAIServingBase):
         request._drops_unlisted_tool_calls = True
         return prompt
 
+    @property
+    def collects_input_ids_images(self) -> bool:
+        return self._renders_with_jinja() or isinstance(
+            self._encoding_adapter, DeepSeekRecipeChatEncodingAdapter
+        )
+
     def _renders_with_jinja(self) -> bool:
         return (
             self.template_manager.chat_template_name is None
             and self._encoding_adapter is None
             and self.chat_encoding_spec is None
         )
+
+    def _collect_input_ids_images(
+        self, request: ChatCompletionRequest, tools: list[dict] | None
+    ) -> list:
+        if self._renders_with_jinja():
+            return self._collect_message_images(request)
+        if isinstance(
+            self._encoding_adapter, DeepSeekRecipeChatEncodingAdapter
+        ) and _has_non_text_parts(request):
+            return self._encoding_adapter.message_images(
+                request=request,
+                tools=tools,
+                thinking=self._thinking_requested(request),
+            )
+        return []
 
     def _collect_message_images(self, request: ChatCompletionRequest) -> list:
         image_data = []
@@ -2128,9 +2160,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 [],
             )
         if video_data or audio_data:
-            raise ValueError(
-                "input_ids with video or audio content is not supported"
-            )
+            raise ValueError("input_ids with video or audio content is not supported")
         return image_data
 
     def _apply_jinja_template(
