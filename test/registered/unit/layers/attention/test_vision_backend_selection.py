@@ -212,3 +212,95 @@ def test_mask_kept_when_not_block_diagonal(flatten_batch, cu, s):
     cu_seqlens = torch.tensor(cu, dtype=torch.int32)
 
     assert backend._maskless_seq_lens(s=s, bsz=1, cu_seqlens=cu_seqlens) is None
+
+
+def test_per_sequence_sdpa_does_not_coalesce_on_cpu(monkeypatch):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+    )
+    cu_seqlens = torch.tensor([0, 8, 16, 24], dtype=torch.int32)
+    q, k, v = _sdpa_qkv(24)
+
+    batch_dims = []
+    real_sdpa = F.scaled_dot_product_attention
+
+    def spy_sdpa(qb, kb, vb, *args, **kwargs):
+        batch_dims.append(qb.shape[0])
+        return real_sdpa(qb, kb, vb, *args, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
+    assert batch_dims == [1, 1, 1]
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", real_sdpa)
+    torch.testing.assert_close(output, _masked_forward(backend, q, k, v, cu_seqlens))
+
+
+def test_sdpa_batched_matches_masked_on_cpu(monkeypatch):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+    )
+    bsz, seq_len = 5, 16
+    cu_seqlens = torch.arange(0, (bsz + 1) * seq_len, seq_len, dtype=torch.int32)
+    q, k, v = _sdpa_qkv(bsz * seq_len)
+
+    batch_dims = []
+    real_sdpa = F.scaled_dot_product_attention
+
+    def spy_sdpa(qb, kb, vb, *args, **kwargs):
+        batch_dims.append(qb.shape[0])
+        return real_sdpa(qb, kb, vb, *args, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    output = backend._sdpa_batched(q, k, v, bsz=bsz)
+    assert batch_dims == [bsz]
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", real_sdpa)
+    torch.testing.assert_close(output, _masked_forward(backend, q, k, v, cu_seqlens))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("seq_lens", "expected_batch_dims"),
+    [
+        ([16] * 5, [5]),
+        ([8, 8, 16, 16, 4], [2, 2, 1]),
+        ([8, 16, 24], [1, 1, 1]),
+    ],
+)
+def test_per_sequence_sdpa_cuda_coalesced_matches_masked(
+    monkeypatch, seq_lens, expected_batch_dims
+):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+    )
+    cu = [0]
+    for length in seq_lens:
+        cu.append(cu[-1] + length)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device="cuda")
+    q, k, v = [t.cuda() for t in _sdpa_qkv(cu[-1])]
+
+    batch_dims = []
+    real_sdpa = F.scaled_dot_product_attention
+
+    def spy_sdpa(qb, kb, vb, *args, **kwargs):
+        batch_dims.append(qb.shape[0])
+        return real_sdpa(qb, kb, vb, *args, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy_sdpa)
+    output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
+    assert batch_dims == expected_batch_dims
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", real_sdpa)
+    expected = _masked_forward(backend, q, k, v, cu_seqlens)
+
+    torch.testing.assert_close(output, expected)
