@@ -72,6 +72,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
+    validate_optional_image_sizes,
     validate_optional_list_i64_1d_2d,
 )
 from sglang.srt.utils.msgpack_utils import (
@@ -244,6 +245,10 @@ class GenerateReqInput:
         Optional[Union[List[List[int]], List[int]]],
         PlainValidator(validate_optional_list_i64_1d_2d),
     ] = None
+    image_sizes: Annotated[
+        Optional[List[List[int]]],
+        PlainValidator(validate_optional_image_sizes),
+    ] = field(default=None, kw_only=True)
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
     input_embeds: Optional[
         Annotated[
@@ -518,6 +523,8 @@ class GenerateReqInput:
         """
         self._validate_inputs()
         self._determine_batch_size()
+        if self.image_sizes is not None and self.batch_size != 1:
+            raise ValueError("image_sizes supports a single prompt.")
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
@@ -1151,6 +1158,7 @@ class GenerateReqInput:
             session_id=self.session_id,
             text=self.text[i] if self.text is not None else None,
             input_ids=self.input_ids[i] if self.input_ids is not None else None,
+            image_sizes=self.image_sizes,
             input_embeds=(
                 self.input_embeds[i] if self.input_embeds is not None else None
             ),

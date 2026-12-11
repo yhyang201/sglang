@@ -14,13 +14,16 @@ use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
+use crate::tokenizer::prompt::{
+    chat_tokens_for, has_caller_input_ids, request_tokens_for, ImagePrompt, RequestTokens,
+};
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
-use serde_json::{json, Number, Value};
+use serde_json::{json, Map, Number, Value};
+use sglang_processor::mm_plan::{is_inline_image_part, ImagePlanner};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
@@ -281,11 +284,13 @@ pub(super) struct PreparedRequest {
     /// Media items of chat `messages`, `/generate` or typed `Generate` media
     /// fields, or multimodal embeddings and rerank inputs, for the access log.
     pub(super) media: MediaCounts,
-    /// Whether chat forwards `tokens` as `input_ids`; `None` for `/generate`,
+    /// Whether chat forwards `tokens` as `input_ids` (the untagged prompt ids for
+    /// a chat whose images the router expanded); `None` for `/generate`,
     /// embeddings, classify and rerank, which prepare their own body.
     input_ids_forwarding: Option<InputIdsForwarding>,
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
+    expanded_images: Option<ImagePrompt>,
     parsed_body: Option<Value>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
@@ -300,6 +305,7 @@ impl Preprocessor {
     pub(super) fn openai(
         &self,
         openai_settings: Option<&OpenAiSettings>,
+        image_planner: Option<&ImagePlanner>,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
@@ -363,13 +369,25 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&self.tokenizers, &model, parsed_body));
+        let (tokens, image_prompt) = match parsed_body.as_ref() {
+            Some(parsed_body) if path == CHAT_PATH => {
+                chat_tokens_for(&self.tokenizers, &model, parsed_body, image_planner)
+            }
+            Some(parsed_body) => (
+                request_tokens_for(&self.tokenizers, &model, parsed_body),
+                None,
+            ),
+            None => (None, None),
+        };
         // Routing tokens can replace engine tokenization only for supported chat templates.
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
-        let input_tokens = input_token_count(tokens.as_ref(), &body);
+        let forwarding = forwarding_scope.map(|scope| match image_prompt {
+            Some(_) => InputIdsForwarding::Forwarded,
+            None => input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()),
+        });
+        let input_tokens = match &image_prompt {
+            Some(prompt) => prompt.expanded_ids.len().max(1),
+            None => input_token_count(tokens.as_ref(), &body),
+        };
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -399,6 +417,7 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            expanded_images: image_prompt,
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -515,6 +534,7 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            expanded_images: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -644,6 +664,7 @@ impl Preprocessor {
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            expanded_images: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -699,6 +720,7 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            expanded_images: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -721,31 +743,56 @@ impl PreparedRequest {
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
-    /// The engine body for one dispatch attempt; each attempt brings its own
-    /// bootstrap fields and rid.
+    /// The engine body for one dispatch attempt, and the decode leg's when it
+    /// differs; each attempt brings its own bootstrap fields and rid.
     pub(super) fn outgoing_body(
         &mut self,
         metrics: &MetricsRegistry,
         bootstrap: Option<&BootstrapFields>,
         engine_rid: Option<&str>,
-    ) -> Result<Bytes, ApiError> {
+    ) -> Result<(Bytes, Option<Bytes>), ApiError> {
         if self.body.is_empty() {
-            return Ok(self.body.clone());
+            return Ok((self.body.clone(), None));
         }
         let input_ids = self
             .tokens
             .as_ref()
             .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded))
             .map(|tokens| tokens.ids.as_slice());
+        let input_ids = self
+            .expanded_images
+            .as_ref()
+            .map(|prompt| prompt.prompt_ids.as_slice())
+            .or(input_ids);
+        let decode_prompt = self
+            .expanded_images
+            .as_ref()
+            .filter(|_| bootstrap.is_some());
         // The first attempt consumes the cached parse; a retry re-parses `body`.
-        let body = build_outgoing_body(
-            &self.body,
-            self.parsed_body.take(),
-            input_ids,
-            bootstrap,
-            &self.sampling_defaults,
-            engine_rid,
-        )?;
+        let (body, decode) = match decode_prompt {
+            Some(prompt) => {
+                let fields = outgoing_fields(
+                    &self.body,
+                    self.parsed_body.take(),
+                    input_ids,
+                    bootstrap,
+                    &self.sampling_defaults,
+                    engine_rid,
+                )?;
+                (serialize_fields(&fields)?, decode_body(fields, prompt))
+            }
+            None => (
+                build_outgoing_body(
+                    &self.body,
+                    self.parsed_body.take(),
+                    input_ids,
+                    bootstrap,
+                    &self.sampling_defaults,
+                    engine_rid,
+                )?,
+                None,
+            ),
+        };
         // Book only after the outgoing body exists; a request rejected here
         // (an f64-overflow literal re-parsed for PD bootstrap) was never dispatched.
         if let (Some(forwarding), false) = (self.input_ids_forwarding, self.forwarding_booked) {
@@ -755,8 +802,19 @@ impl PreparedRequest {
                 metrics.record_ingress_tokenize_error(&self.model.0);
             }
         }
-        Ok(body)
+        Ok((body, decode))
     }
+}
+
+fn decode_body(mut fields: Map<String, Value>, prompt: &ImagePrompt) -> Option<Bytes> {
+    fields.insert("input_ids".into(), json!(prompt.expanded_ids));
+    fields.insert("image_sizes".into(), json!(prompt.image_sizes));
+    for message in fields.get_mut("messages")?.as_array_mut()? {
+        if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+            parts.retain(|part| !is_inline_image_part(part));
+        }
+    }
+    serde_json::to_vec(&fields).ok().map(Bytes::from)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -1283,6 +1341,25 @@ fn build_outgoing_body(
             return Ok(spliced);
         }
     }
+    let body_fields = outgoing_fields(
+        body,
+        parsed_body,
+        input_ids,
+        bootstrap,
+        sampling_defaults,
+        rid,
+    )?;
+    serialize_fields(&body_fields)
+}
+
+fn outgoing_fields(
+    body: &Bytes,
+    parsed_body: Option<Value>,
+    input_ids: Option<&[u32]>,
+    bootstrap: Option<&BootstrapFields>,
+    sampling_defaults: &[(SamplingField, Number)],
+    rid: Option<&str>,
+) -> Result<Map<String, Value>, ApiError> {
     let parsed = match parsed_body {
         Some(cached_body) => cached_body,
         None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
@@ -1308,7 +1385,11 @@ fn build_outgoing_body(
         body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
         body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
     }
-    let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
+    Ok(body_fields)
+}
+
+fn serialize_fields(body_fields: &Map<String, Value>) -> Result<Bytes, ApiError> {
+    let bytes = serde_json::to_vec(body_fields).map_err(|e| {
         ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
     })?;
     Ok(Bytes::from(bytes))
@@ -1494,8 +1575,9 @@ fn request_has_non_text_content(value: &Value) -> bool {
 }
 
 /// Image, video, and audio content parts need the engine's multimodal
-/// processor, so such chats can never carry `input_ids`. Other non-string
-/// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
+/// processor, so such chats carry `input_ids` only when the router expanded
+/// their images. Other non-string parts (`refusal`,
+/// `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
     value
         .get("messages")

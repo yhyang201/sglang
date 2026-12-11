@@ -11,6 +11,7 @@ use anyhow::Result;
 use chat_formatter::ChatFormatter;
 use dashmap::DashMap;
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
+use sglang_processor::mm_plan::{ImageFamily, ImagePlanner, ModelConfigs};
 use sglang_processor::openai::{ChatModel, OpenAiTokenizer, ReasoningToggle, TokenPieces};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -83,6 +84,7 @@ pub struct TokenizerRegistry {
     chat_model: ChatModel,
     /// Ids of the placeholder tokens a rendered chat carries for its images.
     media_token_ids: Vec<u32>,
+    image_planner: Option<Arc<ImagePlanner>>,
 }
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
@@ -101,39 +103,74 @@ pub const MEDIA_TAG_LEN: usize = 3;
 pub const MEDIA_TAG_MARK: u32 = u32::MAX;
 
 /// Routing-only ids for a chat with images: after each placeholder in `ids`,
-/// [`MEDIA_TAG_LEN`] ids derived from the image's source (`images`, in
-/// placeholder order), so chats whose text is the same but whose images differ
-/// hash differently from their first image on, as they do in the engine, whose
-/// cache keys carry each image's own hash. Nothing before the first image
-/// changes, so the prefix KV events can confirm is hashed as the engine hashes
-/// it. These ids never reach an engine nor a token count: a chat with media is
-/// ineligible for `input_ids` forwarding, and counts use the untagged ids.
+/// [`MEDIA_TAG_LEN`] ids derived from the image's content (`images`, its
+/// sources in placeholder order), so chats whose text is the same but whose
+/// images differ hash differently from their first image on, as they do in the
+/// engine, whose cache keys carry each image's own hash. Nothing before the
+/// first image changes, so the prefix KV events can confirm is hashed as the
+/// engine hashes it. These ids never reach an engine: a chat whose images the
+/// router expands forwards its untagged ids, and any other chat with media is
+/// ineligible for `input_ids` forwarding.
 pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String]) -> Vec<u32> {
-    if placeholders.is_empty() || images.is_empty() {
+    tag_media(
+        ids,
+        placeholders,
+        images.iter().map(|source| media_tag(source)),
+    )
+}
+
+pub(crate) fn tag_planned_images(
+    ids: Vec<u32>,
+    placeholders: &[u32],
+    images: &[sglang_processor::mm_plan::PlannedImage],
+) -> Vec<u32> {
+    tag_media(
+        ids,
+        placeholders,
+        images.iter().map(|image| digest_tag(&image.digest)),
+    )
+}
+
+fn tag_media(
+    ids: Vec<u32>,
+    placeholders: &[u32],
+    tags: impl Iterator<Item = [u32; MEDIA_TAG_LEN]>,
+) -> Vec<u32> {
+    let mut tags = tags.peekable();
+    if placeholders.is_empty() || tags.peek().is_none() {
         return ids;
     }
-    let mut tagged = Vec::with_capacity(ids.len() + images.len() * MEDIA_TAG_LEN);
-    let mut images = images.iter();
+    let mut tagged = Vec::with_capacity(ids.len() + tags.size_hint().0 * MEDIA_TAG_LEN);
     for id in ids {
         tagged.push(id);
         if placeholders.contains(&id) {
-            if let Some(source) = images.next() {
-                tagged.extend(media_tag(source));
+            if let Some(tag) = tags.next() {
+                tagged.extend(tag);
             }
         }
     }
     tagged
 }
 
-/// An image's identity tag: [`MEDIA_TAG_MARK`], then the leading bytes of its
-/// source's SHA-256, as a URL or data URL is the identity the engine's own
-/// image hash follows.
+/// An image's identity tag: [`MEDIA_TAG_MARK`], then the leading bytes of the
+/// BLAKE3 digest of its content: the decoded bytes of a base64 data URL, else
+/// the source itself.
 fn media_tag(source: &str) -> [u32; MEDIA_TAG_LEN] {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(source.as_bytes());
+    let decoded = sglang_processor::mm_plan::decode_data_url(source);
+    content_tag(decoded.as_deref().unwrap_or(source.as_bytes()))
+}
+
+fn content_tag(content: &[u8]) -> [u32; MEDIA_TAG_LEN] {
+    digest_tag(&sglang_processor::mm_plan::content_digest(content))
+}
+
+fn digest_tag(digest: &str) -> [u32; MEDIA_TAG_LEN] {
+    let hex = digest
+        .strip_prefix("blake3:")
+        .expect("a blake3 content digest");
     let mut tag = [MEDIA_TAG_MARK; MEDIA_TAG_LEN];
     for (i, word) in tag[1..].iter_mut().enumerate() {
-        *word = u32::from_be_bytes(digest[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+        *word = u32::from_str_radix(&hex[i * 8..i * 8 + 8], 16).expect("hex digest");
     }
     tag
 }
@@ -151,6 +188,47 @@ fn media_token_ids(tokenizer_json: &serde_json::Value) -> Vec<u32> {
         })
         .filter_map(|token| token["id"].as_u64().and_then(|id| u32::try_from(id).ok()))
         .collect()
+}
+
+fn load_image_planner(
+    model_id: &str,
+    files: &adapter::ModelFiles,
+    tokenizer: &Tokenizer,
+) -> Option<Arc<ImagePlanner>> {
+    let mut unreadable = None;
+    let configs = ModelConfigs::read(|file| {
+        files.json(file).unwrap_or_else(|e| {
+            unreadable.get_or_insert(e);
+            None
+        })
+    });
+    let family = ImageFamily::detect(&configs.config)?.name();
+    if let Some(e) = unreadable {
+        tracing::warn!(model = %model_id, family, error = %format!("{e:#}"),
+            "cannot read the model's processor config; chat images go to the engines as sent");
+        return None;
+    }
+    let token_id = |token: &str| tokenizer.token_to_id(token).ok().flatten();
+    match ImagePlanner::from_model_files(&configs, &token_id) {
+        Ok(Some(planner)) => {
+            tracing::info!(model = %model_id, family, spec = ?planner.spec(),
+                "chat images are expanded by the router from the model files while every \
+                 worker of the model reports router_image_expansion");
+            Some(Arc::new(planner))
+        }
+        Ok(None) => {
+            tracing::info!(model = %model_id, family,
+                "the router does not expand this model's chat images; they go to the engines \
+                 as sent");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(model = %model_id, family, error = %e,
+                "cannot build the image planner from the model files; chat images go to the \
+                 engines as sent");
+            None
+        }
+    }
 }
 
 /// `get_context_length` over the model's text config.
@@ -237,6 +315,7 @@ impl TokenizerRegistry {
             // Read from the chat formatter below.
             ..ChatModel::default()
         };
+        me.image_planner = load_image_planner(&m.id, &files, &t);
         me.inner.insert(m.id.clone(), t);
         me.stats = stats;
         me.prompt_affixes = adapter::prompt_affixes(tokenizer_path, &files)
@@ -246,11 +325,19 @@ impl TokenizerRegistry {
                      /v1/classify forward text")
             })
             .ok();
+        let image_token = me
+            .image_planner
+            .as_ref()
+            .and_then(|planner| u32::try_from(planner.image_token_id()).ok());
+        if let Some(id) = image_token.filter(|id| !me.media_token_ids.contains(id)) {
+            me.media_token_ids.push(id);
+        }
         match ChatFormatter::load_from(&m.id, &files) {
             Ok(Some(formatter)) => {
                 let mut formatter = formatter
                     .with_defaults(&m.default_chat_template_kwargs)
-                    .with_prompt_affixes(me.prompt_affixes.as_ref());
+                    .with_prompt_affixes(me.prompt_affixes.as_ref())
+                    .with_image_token(image_token);
                 // The processor encodes DeepSeek prompts with HF `tokenizers`. The
                 // router's tokenizer beats it only with the L1 cache (a new turn
                 // re-encodes only its new segments) or fastokens; HF without L1
@@ -315,10 +402,16 @@ impl TokenizerRegistry {
         &self.chat_model
     }
 
-    /// Ids of the image placeholder tokens a rendered chat can carry (empty when
-    /// the tokenizer declares none).
+    /// Ids of the image placeholder tokens a rendered chat can carry: those the
+    /// tokenizer declares and the image planner's (empty when there are none).
     pub fn media_token_ids(&self) -> &[u32] {
         &self.media_token_ids
+    }
+
+    pub fn image_planner(&self, model_id: &str) -> Option<Arc<ImagePlanner>> {
+        self.image_planner
+            .clone()
+            .filter(|_| self.formatters.contains_key(model_id))
     }
 
     pub fn stats(&self) -> &stats::TokenizerStats {
@@ -362,6 +455,15 @@ impl TokenizerRegistry {
         self.formatters.contains_key(model_id)
     }
 
+    pub fn remote_image_inlining(
+        &self,
+        model_id: &str,
+    ) -> Option<sglang_processor::RemoteImageInlining> {
+        self.formatters
+            .get(model_id)
+            .map(|entry| entry.formatter.remote_image_inlining())
+    }
+
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).
     pub fn is_minimax_m31(&self, model_id: &str) -> bool {
         self.formatters
@@ -388,6 +490,22 @@ impl TokenizerRegistry {
         request: &serde_json::Value,
     ) -> Option<Vec<u32>> {
         crate::off_worker::run(|| self.encode_chat_now(model_id, request, true))
+    }
+
+    pub fn encode_image_chat(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        planner: &ImagePlanner,
+    ) -> Option<sglang_processor::mm_plan::ImageChat> {
+        sglang_processor::mm_plan::check_image_chat(request).ok()?;
+        let entry = Arc::clone(&*self.formatters.get(model_id)?);
+        let tokenizer = self.get(model_id)?;
+        crate::off_worker::run(|| {
+            entry
+                .formatter
+                .encode_image_chat(&tokenizer, request, planner)
+        })
     }
 
     fn encode_chat_now(

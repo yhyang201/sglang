@@ -98,11 +98,13 @@
 //! `/v1/chat/completions` request, so `outcome!="forwarded"` over the sum is
 //! the share the engine tokenized itself:
 //!
-//! - `forwarded` — router-rendered `input_ids` replaced engine tokenization.
+//! - `forwarded` — router-rendered `input_ids` replaced engine tokenization,
+//!   including chats whose images the router expanded.
 //! - `disabled` — forwarding is off for the model (`--disable-input-ids-forwarding`
 //!   or no chat formatter).
 //! - `ineligible_multimodal` — the chat carries image, video, or audio content
-//!   parts, which only the engine's multimodal processor can tokenize.
+//!   parts the router did not expand, which only the engine's multimodal
+//!   processor can tokenize.
 //! - `ineligible` — the forwarding guard excluded some other request shape
 //!   (tools, non-string content, caller `input_ids`, template controls, ...;
 //!   only caller `input_ids` on models that forward all text chats).

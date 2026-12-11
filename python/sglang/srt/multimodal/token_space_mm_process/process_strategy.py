@@ -1,9 +1,13 @@
+import functools
+import importlib
 from collections.abc import Mapping
 from types import MappingProxyType
 
+import msgspec
 import torch
 from transformers import BatchFeature
 
+from sglang.srt.multimodal import multimodal_processor_mixin
 from sglang.srt.multimodal.modality import Modality
 
 
@@ -19,6 +23,34 @@ def concat_media_features(item_features):
         )
         for name in item_features[0]
     }
+
+
+_EXACT_GPU_IMAGE_PREPROCESS_MODULE = "sglang.srt.multimodal.exact_gpu_image_preprocess"
+
+
+class ImagePlan(msgspec.Struct, frozen=True, kw_only=True):
+    image_token_id: int
+    num_tokens: int
+    expansion: tuple[int, ...]
+    item_fields: dict
+
+
+def hf_image_processing_module(image_processor):
+    hf_class = next(
+        cls
+        for cls in type(image_processor).__mro__
+        if cls.__module__ != _EXACT_GPU_IMAGE_PREPROCESS_MODULE
+    )
+    if not hf_class.__module__.startswith("transformers."):
+        return None
+    return importlib.import_module(hf_class.__module__)
+
+
+def resolve_hf_image_kwargs(image_processor, kwargs) -> dict:
+    kwargs = dict(kwargs)
+    for name in image_processor._valid_kwargs_names:
+        kwargs.setdefault(name, getattr(image_processor, name, None))
+    return image_processor._standardize_kwargs(**kwargs)
 
 
 def _to_contiguous_spans(positions: torch.Tensor) -> list[tuple[int, int]]:
@@ -56,6 +88,9 @@ class TokenSpaceProcessStrategy:
     # Media loading options; None keeps the loader's 16 kHz audio default.
     audio_sample_rate: int | None = None
     discard_alpha_channel: bool = True
+    gpu_image_decode: bool = True
+    apply_exif_orientation: bool = True
+    rgb_conversion: str = "convert"
 
     def __init__(self, hf_config, processor, *, mm_process_config=None):
         # `processor` is the shared original; read config from it here, never keep it.
@@ -66,6 +101,30 @@ class TokenSpaceProcessStrategy:
         self.audio_config = mm_process_config.get("audio", {})
         # Token IDs and sizes for expansion, e.g. image_token_id, spatial_merge_size.
         self.mm_token_expansion_params = {}
+
+    def load_image(self, source):
+        image, _ = multimodal_processor_mixin.load_image(
+            source,
+            self.gpu_image_decode,
+            apply_exif_orientation=self.apply_exif_orientation,
+        )
+        if isinstance(image, torch.Tensor):
+            return image
+        if self.discard_alpha_channel:
+            if self.rgb_conversion == "smart":
+                return multimodal_processor_mixin.smart_to_rgb(image)
+            if image.mode != "RGB":
+                return image.convert("RGB")
+        image.load()
+        return image
+
+    def load_video(self, source, *, video_decode_device):
+        return multimodal_processor_mixin.load_video(
+            source, use_gpu=video_decode_device != "cpu"
+        )
+
+    def load_audio(self, source):
+        return multimodal_processor_mixin.load_audio(source, self.audio_sample_rate)
 
     def resolve_media_options(
         self, processor, *, image_device=None, video_device=None
@@ -121,6 +180,30 @@ class TokenSpaceProcessStrategy:
 
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
         raise NotImplementedError
+
+    def plan_image(self, width, height, processor, **kwargs) -> ImagePlan | None:
+        return None
+
+    def _plan_from_features(self, features, *, processor) -> ImagePlan:
+        image_token_id = self.mm_token_expansion_params["image_token_id"]
+        tokenizer = multimodal_processor_mixin._tokenizer_of(processor)
+        (expansion,) = self.get_mm_token_expansion_spec(
+            self.merge_image_features([features]),
+            encode_expansion_text=functools.partial(
+                tokenizer.encode, add_special_tokens=False
+            ),
+        )[image_token_id]
+        return ImagePlan(
+            image_token_id=image_token_id,
+            num_tokens=expansion.count(image_token_id),
+            expansion=tuple(expansion),
+            item_fields={
+                name: value
+                for name, value in features.items()
+                if self.mm_item_fields.get(name) == Modality.IMAGE
+                and name not in self.mm_feature_fields
+            },
+        )
 
     def process_video(self, video, processor, preprocess_kwargs, **kwargs):
         raise NotImplementedError

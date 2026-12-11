@@ -55,6 +55,21 @@ def validate_list_i64_1d(v: Any) -> list[int]:
     return v
 
 
+def validate_optional_image_sizes(v: Any) -> list[list[int]] | None:
+    if v is None:
+        return None
+    if not isinstance(v, list):
+        raise ValueError(f"must be list or null; got {type(v).__name__}")
+    for i, size in enumerate(v):
+        if (
+            not isinstance(size, list)
+            or len(size) != 2
+            or not all(type(side) is int and side > 0 for side in size)
+        ):
+            raise ValueError(f"entry {i} must be [width, height] of positive ints")
+    return v
+
+
 def validate_optional_list_i64_1d_2d(
     v: Any,
 ) -> list[int] | list[list[int]] | None:

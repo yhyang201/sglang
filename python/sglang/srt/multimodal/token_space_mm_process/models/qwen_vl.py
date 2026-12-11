@@ -22,6 +22,8 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
 )
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
+    hf_image_processing_module,
+    resolve_hf_image_kwargs,
 )
 from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
@@ -36,6 +38,12 @@ _ITEM_VIDEO_LAYOUT_KEYS = frozenset(
         "temporal_patch_size",
         "device",
         "return_tensors",
+    }
+)
+_QWEN_IMAGE_PROCESSING_MODULES = frozenset(
+    {
+        "transformers.models.qwen2_vl.image_processing_qwen2_vl",
+        "transformers.models.qwen2_vl.image_processing_pil_qwen2_vl",
     }
 )
 
@@ -193,6 +201,28 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
         return dict(
             processor.image_processor([image], **{**kwargs, **preprocess_kwargs})
+        )
+
+    def plan_image(self, width, height, processor, **kwargs):
+        image_processor = processor.image_processor
+        module = hf_image_processing_module(image_processor)
+        if module is None or module.__name__ not in _QWEN_IMAGE_PROCESSING_MODULES:
+            return None
+        options = resolve_hf_image_kwargs(image_processor, kwargs)
+        if not options["do_resize"]:
+            return None
+        patch_size = options["patch_size"]
+        resized_height, resized_width = module.smart_resize(
+            height,
+            width,
+            factor=patch_size * options["merge_size"],
+            min_pixels=options["size"].shortest_edge,
+            max_pixels=options["size"].longest_edge,
+        )
+        grid = [1, resized_height // patch_size, resized_width // patch_size]
+        return self._plan_from_features(
+            {"image_grid_thw": torch.tensor([grid], dtype=torch.long)},
+            processor=processor,
         )
 
     # Adapted from the video steps of sglang.srt.multimodal.processors.qwen_vl.QwenVLImageProcessor._process_mm_data_uncached;

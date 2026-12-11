@@ -87,6 +87,7 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    pub router_image_expansion: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -220,6 +221,7 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            router_image_expansion: parsed.router_image_expansion,
         }
     }
 
@@ -451,6 +453,8 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    #[serde(default)]
+    router_image_expansion: bool,
 }
 
 #[derive(Debug, Deserialize)]

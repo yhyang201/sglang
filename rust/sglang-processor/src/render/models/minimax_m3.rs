@@ -42,6 +42,8 @@ const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 const MEDIA_PARTS: &[&str] = &["image_url", "input_image", "video_url", "audio_url"];
 
+const IMAGE_PLACEHOLDER: &str = "]<]image[>[";
+
 /// `template_detection._is_minimax_m3`: M3's think tags or its tool-call namespace token.
 pub(crate) fn is_minimax_m3(template: &str) -> bool {
     template.contains("<mm:think>") || template.contains("]<]minimax[>[")
@@ -62,6 +64,7 @@ pub(crate) fn render(
     message_context: &str,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<String>>,
 ) -> Result<(String, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -83,9 +86,15 @@ pub(crate) fn render(
     // The template renders tool results by position, not by `tool_call_id`.
     let mut messages = canonical_tool_order(messages)
         .into_iter()
-        .map(|message| template_message(message, content_parts))
+        .map(|message| template_message(message, content_parts, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
+    let rendered_images = images.as_deref().map_or(0, Vec::len);
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    if rendered_images > 0 && !prefix.is_empty() {
+        return Err(RenderError::Declined(
+            "images with continue_final_message".into(),
+        ));
+    }
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -96,9 +105,9 @@ pub(crate) fn render(
     if messages.iter().any(|message| {
         message["content"].as_array().is_some_and(|parts| {
             !parts.is_empty()
-                && parts
-                    .iter()
-                    .all(|part| part["text"].as_str().is_none_or(str::is_empty))
+                && parts.iter().all(|part| {
+                    part["type"] != "image" && part["text"].as_str().is_none_or(str::is_empty)
+                })
         })
     }) {
         return Err(RenderError::Declined("content parts with no text".into()));
@@ -117,6 +126,11 @@ pub(crate) fn render(
     let prompt = formatter
         .render(&PreservedRequest { tools, args })
         .map_err(|error| format!("{error:#}"))?;
+    if images.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
+        return Err(RenderError::Declined(
+            "image placeholders that do not match the images".into(),
+        ));
+    }
     Ok((prompt, prefix))
 }
 
@@ -379,7 +393,11 @@ fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
 /// The message SGLang's Jinja path hands the template: content as
 /// `process_content_for_template_format` (the selected template's format) and
 /// `normalize_tool_content` leave it.
-fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<Value, RenderError> {
+fn template_message(
+    mut message: Value,
+    content_parts: Option<bool>,
+    mut images: Option<&mut Vec<String>>,
+) -> Result<Value, RenderError> {
     if let Some(fields) = message.as_object_mut() {
         // M3's templates read only the request's tools.
         fields.remove("tools");
@@ -391,16 +409,39 @@ fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<V
         RenderError::Declined("cannot determine the template's content format".into())
     })?;
     let mut texts = Vec::new();
+    let mut kept = Vec::new();
     let mut references = false;
     for part in parts {
         match part["type"].as_str() {
-            Some("text" | "input_text") => texts.push(part["text"].clone()),
+            Some("text" | "input_text") => {
+                texts.push(part["text"].clone());
+                kept.push(json!({"type": "text", "text": part["text"]}));
+            }
+            Some("image_url") if images.is_some() => {
+                let Some(url) = part["image_url"]["url"].as_str() else {
+                    return Err(RenderError::Declined("an image part with no url".into()));
+                };
+                if let Some(images) = images.as_deref_mut() {
+                    images.push(url.to_owned());
+                }
+                kept.push(json!({"type": "image"}));
+            }
             Some(kind) if MEDIA_PARTS.contains(&kind) => {
                 return Err(RenderError::Declined("MiniMax-M3 media".into()));
             }
             Some("tool_reference") => references = true,
             _ => {}
         }
+    }
+    let has_images = kept.len() > texts.len();
+    if has_images {
+        if !content_parts || references {
+            return Err(RenderError::Declined(
+                "image parts under the string content format or with tool_reference".into(),
+            ));
+        }
+        message["content"] = Value::Array(kept);
+        return Ok(message);
     }
     // The template skips a `tool_reference` part, but prints one in a tool result as
     // a Python dict, and a turn of only references still counts as content.

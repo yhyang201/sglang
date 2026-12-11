@@ -13,9 +13,18 @@ the implementation, and SGLang code exists only where the two differ.
 
 Scope: the request -> prompt -> token ids path, plus the checks that let hosts
 serve the model's OpenAI requests through `/generate` (see "OpenAI layer").
-Chat rendering with media is not covered here: `render_request` fails on media
-content parts, so hosts send those chats to the engine. The fixture generator
-serves every checkpoint text-only, so a media case records that rejection.
+Chat rendering with media is mostly not covered here: `render_request` fails on
+media content parts, and a text-only fixture records that rejection. Image chats
+render through `ChatFormatter::encode_chat_request_with_images`, which sgl-router's
+image expansion (`mm_plan`'s `encode_image_chat_request`) calls: DeepSeek-V4 and
+V4.1 through deepseek-recipe (`encode_multimodal_request`), and GLM-5.3,
+MiniMax-M3 and Qwen3.8 through `render_request_with_images`, which renders one
+placeholder per image and returns the image sources in placeholder order. Their
+fixtures mark an image case with `with_images: true` and record those sources as
+`image_data`; `tests/parity.rs` renders such a case with
+`render_request_with_images`. No DeepSeek fixture has an image case. A fixture with
+`"multimodal": true` (Qwen3-VL) is served as a multimodal model and records the
+image and video URLs the processor receives, in order.
 
 Image preprocessing (`src/mm/`) has its own skill:
 [`processor-mm-parity`](../processor-mm-parity/SKILL.md).

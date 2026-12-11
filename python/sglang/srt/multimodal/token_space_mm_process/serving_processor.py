@@ -1,4 +1,5 @@
 import functools
+import logging
 import os
 from typing import Optional
 
@@ -11,6 +12,9 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
@@ -18,8 +22,8 @@ from sglang.srt.multimodal.serving_preprocessing import (
     fast_image_processor_device,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
-    resolve_hf_image_token_counts,
 )
+from sglang.srt.multimodal.token_space_mm_process.process_strategy import ImagePlan
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
 )
@@ -30,6 +34,9 @@ from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureT
 from sglang.srt.runtime_context import get_exec, get_mm
 from sglang.srt.utils import is_cuda, is_cuda_alike
 
+logger = logging.getLogger(__name__)
+
+_PLANNING_PROBE_SIZE = (448, 448)
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
 _OUTPUT_TOKEN_ID_PARAMS = {
     "im_token_id": "image_token_id",
@@ -141,6 +148,25 @@ class TokenSpaceSGLangProcessor:
         self.mm_tokens = self._serving_spec.build_mm_tokens(_processor)
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
+        self.plans_images = self._probe_image_planning()
+        self.router_image_expansion = self.plans_images and not (
+            mm.mm_process_config or {}
+        ).get("image")
+
+    def _probe_image_planning(self) -> bool:
+        try:
+            return self._core.plan_images([_PLANNING_PROBE_SIZE])[0] is not None
+        except Exception:
+            logger.warning(
+                "%s cannot plan images by size",
+                type(self._core.strategy).__name__,
+                exc_info=True,
+            )
+            return False
+
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        if self._serving_spec.pixel_values_in_model_dtype:
+            self._core._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
 
     @property
     def cudaipc_mmfeature_pool(self):
@@ -207,7 +233,6 @@ class TokenSpaceSGLangProcessor:
         state is the CUDA IPC pool, which locks its own allocations, and the processor
         fingerprint, which every thread builds to the same value.
         """
-        input_ids = output["input_ids"].flatten()
         # Offsets are where locate_media put each media, inclusive, in list order.
         offsets = {}
         for modality, spans in zip(output["mm_modalities"], output["mm_spans"]):
@@ -223,7 +248,14 @@ class TokenSpaceSGLangProcessor:
         for item in mm_items:
             item.set_pad_value()
         mm_items = self._feature_transport.prepare_mm_items_for_transport(mm_items)
-        input_ids_list = input_ids.tolist()
+        return self._processor_output(
+            output, mm_items=mm_items, modalities=offsets.keys()
+        )
+
+    def _processor_output(
+        self, output, *, mm_items, modalities
+    ) -> MultimodalProcessorOutput:
+        input_ids_list = output["input_ids"].flatten().tolist()
         params = self._core.strategy.mm_token_expansion_params
         # No padded_input_ids: the scheduler pads with the final pad values.
         return MultimodalProcessorOutput(
@@ -231,15 +263,47 @@ class TokenSpaceSGLangProcessor:
             mm_items=mm_items,
             has_causal_image_positions=self._serving_spec.supports_causal_image_positions,
             causal_media_prefix=(
-                bool(offsets)
-                and offsets.keys() <= self._serving_spec.causal_media_prefix_modalities
-                and output.get("mrope_positions") is not None
+                bool(modalities)
+                and modalities <= self._serving_spec.causal_media_prefix_modalities
+                and (
+                    output.get("mrope_positions") is not None
+                    or not self._serving_spec.uses_mrope_positions
+                )
             ),
             **{
                 field: params.get(param)
                 for field, param in _OUTPUT_TOKEN_ID_PARAMS.items()
             },
             **{field: output[field] for field in _OUTPUT_FIELDS if field in output},
+        )
+
+    def plan_images(self, image_sizes) -> list[ImagePlan]:
+        if not self.plans_images:
+            raise ValueError(
+                f"{type(self._core.strategy).__name__} does not plan images by size"
+            )
+        return self._core.plan_images(image_sizes)
+
+    def planned_image_output(
+        self, *, input_ids, image_plans, identities
+    ) -> MultimodalProcessorOutput:
+        output = self._core.build_planned_output(
+            input_ids=input_ids, image_plans=image_plans, compute_mrope_positions=True
+        )
+        mm_items = []
+        for plan, spans, identity in zip(
+            image_plans, output["mm_spans"], identities, strict=True
+        ):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[(start, end - 1) for start, end in spans],
+                model_specific_data=dict(plan.item_fields),
+            )
+            item.set_identity(identity)
+            mm_items.append(item)
+        self._bind_cache_namespaces(mm_items)
+        return self._processor_output(
+            output, mm_items=mm_items, modalities={Modality.IMAGE}
         )
 
     def _bind_cache_namespaces(self, mm_items: list[MultimodalDataItem]) -> bool:
@@ -281,6 +345,9 @@ class TokenSpaceSGLangProcessor:
         Only the scheduler's fallback calls this. It rebuilds the processor output's
         media fields from each item's strategy fields.
         """
+        # Nothing to rebuild without M-RoPE, as in the legacy base method.
+        if not self._serving_spec.uses_mrope_positions:
+            return None, None
         # TODO(rockdu): Corner case: requests that arrive without M-RoPE positions.
         # Check whether every frontend can send positions, so this fallback can be removed.
         strategy = self._core.strategy
@@ -303,8 +370,16 @@ class TokenSpaceSGLangProcessor:
         return strategy.compute_mrope_positions(output)
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
-        """Per-image expanded token counts, from the HF processor's own helper."""
-        return resolve_hf_image_token_counts(self._core._processor, images)
+        """Per-image expanded token counts, from the strategy's image plans."""
+        image_sizes = [
+            (
+                (image.shape[-1], image.shape[-2])
+                if isinstance(image, torch.Tensor)
+                else image.size
+            )
+            for image in images
+        ]
+        return [plan.num_tokens for plan in self.plan_images(image_sizes)]
 
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""

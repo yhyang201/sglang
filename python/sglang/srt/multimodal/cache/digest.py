@@ -22,13 +22,15 @@ from sglang.kernels.selector import get_kernel
 
 _DOMAIN = b"sglang-mm-structured-identity-v1"
 # Arbitrary; large enough that thread dispatch is a small share of the hash.
-_PARALLEL_HASH_MIN_BYTES = 1 << 20
+_PARALLEL_HASH_MIN_BYTES = 64 << 20
+_PARALLEL_HASH_MAX_THREADS = 16
 
 
 def _blake3(data) -> bytes:
     # BLAKE3 digests do not depend on the thread count.
     large = memoryview(data).nbytes >= _PARALLEL_HASH_MIN_BYTES
-    return blake3.blake3(data, max_threads=blake3.blake3.AUTO if large else 1).digest()
+    max_threads = _PARALLEL_HASH_MAX_THREADS if large else 1
+    return blake3.blake3(data, max_threads=max_threads).digest()
 
 
 def _frame(tag: bytes, *parts: bytes) -> bytes:

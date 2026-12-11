@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod forward;
+mod media_prefetch;
 mod openai;
 mod pd_metadata;
 mod preparation;
@@ -35,6 +36,7 @@ use preparation::{
     COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
 };
 use sglang_api_types::api::v1::{token_ids_or_list, GenerateRequest, TokenIds, TokenIdsOrList};
+use sglang_processor::mm_plan::ImagePlanner;
 use sglang_processor::openai::OpenAiSettings;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -259,6 +261,10 @@ async fn prepare<'a>(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<(PreparedRequest, ModelRouting<'a>), ApiError> {
+    let body = match endpoint {
+        Endpoint::Chat => media_prefetch::inline_remote_images(ctx, body).await,
+        _ => body,
+    };
     off_worker::run_for_body(body.len(), || prepare_now(ctx, endpoint, headers, body))
 }
 
@@ -286,8 +292,12 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let image_planner = matches!(endpoint, Endpoint::Chat)
+                .then(|| model_image_planner(ctx, &model))
+                .flatten();
             ctx.preprocessor.openai(
                 model_openai_settings(ctx, &model).as_deref(),
+                image_planner.as_deref(),
                 path,
                 model,
                 fields,
@@ -823,6 +833,15 @@ fn parse_optional_positive_f64_header(
         )));
     }
     Ok(Some(parsed))
+}
+
+fn model_image_planner(ctx: &AppContext, model: &ModelId) -> Option<Arc<ImagePlanner>> {
+    let planner = ctx.preprocessor.tokenizers().image_planner(&model.0)?;
+    workers_expand_images(&ctx.registry.workers_for(model)).then_some(planner)
+}
+
+fn workers_expand_images(workers: &[Arc<Worker>]) -> bool {
+    !workers.is_empty() && workers.iter().all(|w| w.router_image_expansion())
 }
 
 /// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
