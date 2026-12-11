@@ -29,9 +29,13 @@ LLaVA-Onevision : https://arxiv.org/pdf/2408.03326
 """
 
 import ast
+import ctypes
+import functools
 import itertools
 import math
+import mmap
 import re
+import sys
 from typing import Callable, Literal, Optional, Sequence
 
 import numpy as np
@@ -61,6 +65,44 @@ def batch_single_media_input(value):
     if isinstance(value, list) and (not value or not isinstance(value[0], list)):
         return [value]
     return value
+
+
+_MADV_POPULATE_READ = getattr(mmap, "MADV_POPULATE_READ", 22)
+
+
+@functools.cache
+def _libc() -> Optional[ctypes.CDLL]:
+    if sys.platform != "linux":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        libc.madvise.restype = ctypes.c_int
+        return libc
+    except (OSError, AttributeError):
+        return None
+
+
+def populate_host_pages(tensor: torch.Tensor) -> None:
+    if (
+        sys.platform != "linux"
+        or not tensor.is_cpu
+        or not tensor.is_contiguous()
+        or tensor.numel() == 0
+        or tensor.is_pinned()
+    ):
+        return
+    libc = _libc()
+    if libc is None:
+        return
+    ptr = tensor.data_ptr()
+    if ptr == 0:
+        return
+    page = mmap.PAGESIZE
+    start = ptr & ~(page - 1)
+    end = ptr + tensor.numel() * tensor.element_size()
+    length = ((end - start) + page - 1) & ~(page - 1)
+    libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(length), _MADV_POPULATE_READ)
 
 
 def materialize_multimodal_features(
@@ -108,9 +150,12 @@ def materialize_multimodal_features(
         device=device,
         dtype=dtype,
     )
+    is_cuda_dst = torch.device(device).type == "cuda"
     offset = 0
     for feature in features:
         length = feature.shape[0]
+        if is_cuda_dst:
+            populate_host_pages(feature)
         output[offset : offset + length].copy_(feature, non_blocking=True)
         offset += length
     return output

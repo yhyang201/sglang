@@ -10,6 +10,7 @@ import torch
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
+from sglang.srt.multimodal.mm_utils import populate_host_pages
 from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
@@ -281,8 +282,11 @@ def _move_items_to_device(
             torch.cuda.current_stream(device).wait_event(host_offload_event)
     if defer_move:
         return
+    is_cuda_dst = torch.device(device).type == "cuda"
     for item in items:
         if isinstance(item.feature, torch.Tensor) and item.feature.device != device:
+            if is_cuda_dst:
+                populate_host_pages(item.feature)
             item.feature = item.feature.to(device, non_blocking=True)
 
 
