@@ -2442,7 +2442,7 @@ mod tests {
         ]});
         assert!(!can_forward_chat_tokens(&value));
         assert_eq!(
-            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
             InputIdsForwarding::Ineligible
         );
         value["messages"][1]["reasoning_content"] = Value::Null;
@@ -2470,7 +2470,7 @@ mod tests {
             let value = json!({"messages": messages});
             assert!(!can_forward_chat_tokens(&value), "{roles:?}");
             assert_eq!(
-                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
                 InputIdsForwarding::Ineligible
             );
         }
@@ -2574,10 +2574,355 @@ mod tests {
                 rendered_from_chat,
             });
             assert_eq!(
-                input_ids_forwarding(scope, value, tokens.as_ref()),
+                input_ids_forwarding(scope, value, tokens.as_ref(), false),
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
             );
+        }
+    }
+
+    #[test]
+    fn forwarded_image_ids_follow_the_text_chat_rules() {
+        use InputIdsForwarding::*;
+        let image = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"what is this?"},
+            {"type":"image_url","image_url":{"url":"x"}}
+        ]}]});
+        let mut caller_ids = image.clone();
+        caller_ids["input_ids"] = json!([7]);
+        let mut reasoning_alias = image.clone();
+        reasoning_alias["messages"] = json!([
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":"a","reasoning":"r"},
+            image["messages"][0].clone()
+        ]);
+        let tokens = |rendered_from_chat| RequestTokens {
+            ids: vec![1, 2, 3],
+            rendered_from_chat,
+        };
+        let (never, guarded, all) = (
+            ForwardingScope::Never,
+            ForwardingScope::Guarded,
+            ForwardingScope::AllText,
+        );
+        for (scope, value, rendered, image_ids, expected) in [
+            (all, &image, true, true, Forwarded),
+            (all, &image, true, false, IneligibleMultimodal),
+            (never, &image, true, true, Disabled),
+            (guarded, &image, true, true, Ineligible),
+            (all, &caller_ids, false, true, Ineligible),
+            (all, &reasoning_alias, true, true, Ineligible),
+            (all, &image, false, true, TokenizeFailed),
+        ] {
+            assert_eq!(
+                input_ids_forwarding(scope, Some(value), Some(&tokens(rendered)), image_ids),
+                expected,
+                "scope={scope:?}, request={value}, image_ids={image_ids}"
+            );
+        }
+    }
+
+    fn qwen_image_ctx(
+        dir: &std::path::Path,
+        configure: impl FnOnce(&mut ModelConfig),
+    ) -> Preprocessor {
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(crate::tokenizer::image_model_dir(
+            dir,
+            &crate::tokenizer::QWEN_IMAGE_TOKENS,
+            json!({ "chat_template": crate::tokenizer::QWEN_IMAGE_TEMPLATE }),
+            None,
+        ));
+        configure(&mut ctx.config.model);
+        Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            ctx.metrics,
+        )
+    }
+
+    fn prepare_chat(
+        preprocessor: &Preprocessor,
+        body: &Value,
+        workers_take_image_ids: bool,
+    ) -> PreparedRequest {
+        let raw = body.to_string();
+        preprocessor
+            .openai(
+                None,
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                fields_of(&raw),
+                &HeaderMap::new(),
+                Bytes::from(raw),
+                true,
+                false,
+                workers_take_image_ids,
+            )
+            .unwrap()
+    }
+
+    fn qwen_image_chat(text: &str) -> Value {
+        json!({"model": "stub-model", "temperature": 0.7, "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}}
+            ]},
+            {"role": "assistant", "content": "a cat"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "and this?"}
+            ]}
+        ]})
+    }
+
+    fn minimax_image_preprocessor(
+        dir: &std::path::Path,
+        disable_decode_sizes: bool,
+    ) -> Preprocessor {
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(crate::tokenizer::minimax_image_model_dir(dir));
+        ctx.config.model.disable_decode_image_sizes = disable_decode_sizes;
+        Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            ctx.metrics,
+        )
+    }
+
+    fn minimax_image_chat(first: &str, second: &str) -> Value {
+        json!({"model": "stub-model", "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image_url", "image_url": {"url": first, "max_long_side_pixel": 448}}
+            ]},
+            {"role": "assistant", "content": "a cat"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": second, "detail": "high"}},
+                {"type": "text", "text": "and this?"}
+            ]}
+        ]})
+    }
+
+    #[test]
+    fn decode_body_carries_image_sizes_in_place_of_the_images() {
+        use super::super::decode_images::{png_data_url, DECODE_IMAGE_URL};
+        let wide = png_data_url(640, 480, None);
+        let rotated = png_data_url(300, 200, Some(6));
+        let dir = tempfile::tempdir().unwrap();
+        let preprocessor = minimax_image_preprocessor(dir.path(), false);
+        let body = minimax_image_chat(&wide, &rotated);
+        let mut request = prepare_chat(&preprocessor, &body, true);
+        assert_eq!(
+            request.input_ids_forwarding,
+            Some(InputIdsForwarding::Forwarded)
+        );
+        let metrics = MetricsRegistry::new();
+        let bootstrap = BootstrapFields {
+            host: "10.0.0.1".into(),
+            port: Some(8998),
+            room: 7,
+        };
+        for rid in ["r1", "r2"] {
+            let prefill = request
+                .outgoing_body(&metrics, Some(&bootstrap), Some(rid))
+                .unwrap();
+            let decode = request
+                .decode_body(&metrics, &prefill, true, false)
+                .unwrap();
+            let mut prefill: Value = serde_json::from_slice(&prefill).unwrap();
+            let decode: Value = serde_json::from_slice(&decode).unwrap();
+            assert_eq!(prefill["messages"], body["messages"]);
+            assert_eq!(decode["image_sizes"], json!([[640, 480], [300, 200, 6]]));
+            for (message, part) in [(0, 1), (2, 0)] {
+                prefill["messages"][message]["content"][part]["image_url"]["url"] =
+                    DECODE_IMAGE_URL.into();
+            }
+            prefill["image_sizes"] = decode["image_sizes"].clone();
+            assert_eq!(decode, prefill, "{rid}");
+        }
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(
+                r#"sgl_router_decode_image_sizes_total{model_id="stub-model",outcome="sent"} 1"#
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn decode_body_falls_back_to_the_prefill_body_with_its_reason() {
+        let png = decode_images::png_data_url(64, 64, None);
+        let remote = "https://example.com/a.png";
+        let broken = "data:image/png;base64,AAAA";
+        for (first, takes_sizes, disabled, outcome) in [
+            (png.as_str(), true, true, "disabled"),
+            (png.as_str(), false, false, "decode_unsupported"),
+            (remote, true, false, "not_inline"),
+            (broken, true, false, "unreadable_header"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let preprocessor = minimax_image_preprocessor(dir.path(), disabled);
+            let mut request = prepare_chat(&preprocessor, &minimax_image_chat(first, &png), true);
+            assert_eq!(
+                request.input_ids_forwarding,
+                Some(InputIdsForwarding::Forwarded),
+                "{outcome}"
+            );
+            let metrics = MetricsRegistry::new();
+            for _ in 0..2 {
+                let prefill = request.outgoing_body(&metrics, None, None).unwrap();
+                let decode = request
+                    .decode_body(&metrics, &prefill, takes_sizes, disabled)
+                    .unwrap();
+                assert_eq!(decode, prefill, "{outcome}");
+            }
+            let expected = format!(
+                r#"sgl_router_decode_image_sizes_total{{model_id="stub-model",outcome="{outcome}"}} 1"#
+            );
+            assert!(metrics.render().contains(&expected), "{outcome}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let preprocessor = minimax_image_preprocessor(dir.path(), false);
+        let mut request = prepare_chat(&preprocessor, &minimax_image_chat(&png, &png), false);
+        let metrics = MetricsRegistry::new();
+        let prefill = request.outgoing_body(&metrics, None, None).unwrap();
+        assert_eq!(
+            request
+                .decode_body(&metrics, &prefill, true, false)
+                .unwrap(),
+            prefill
+        );
+        assert!(!metrics
+            .render()
+            .contains("sgl_router_decode_image_sizes_total{"));
+    }
+
+    #[test]
+    fn image_chat_forwards_its_untagged_ids_on_every_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let preprocessor = qwen_image_ctx(dir.path(), |_| {});
+        let tokenizers = preprocessor.tokenizers();
+        let image = tokenizers.media_token_ids()[0];
+        let body = qwen_image_chat("what is this");
+        let ids = tokenizers.encode_chat("stub-model", &body).unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == image).count(), 2);
+        let mut request = prepare_chat(&preprocessor, &body, true);
+        assert_eq!(
+            request.input_ids_forwarding,
+            Some(InputIdsForwarding::Forwarded)
+        );
+        let routing = request.tokens.as_ref().unwrap();
+        assert!(routing.rendered_from_chat);
+        assert_eq!(
+            routing.ids,
+            tokenizers
+                .encode_chat_for_routing("stub-model", &body)
+                .unwrap()
+        );
+        assert_eq!(
+            routing.ids.len(),
+            ids.len() + 2 * crate::tokenizer::MEDIA_TAG_LEN
+        );
+        assert_eq!(request.input_token_count, ids.len());
+        assert_eq!(request.sequence_token_count, ids.len());
+        let metrics = MetricsRegistry::new();
+        let bootstrap = BootstrapFields {
+            host: "10.0.0.1".into(),
+            port: Some(8998),
+            room: 7,
+        };
+        for (bootstrap, rid) in [
+            (None, "r1"),
+            (Some(&bootstrap), "r2"),
+            (Some(&bootstrap), "r3"),
+        ] {
+            let sent: Value = serde_json::from_slice(
+                &request
+                    .outgoing_body(&metrics, bootstrap, Some(rid))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(sent["input_ids"], json!(ids), "{rid}");
+            assert_eq!(sent["messages"], body["messages"], "{rid}");
+            assert_eq!(sent["temperature"], body["temperature"], "{rid}");
+            assert_eq!(sent["rid"], rid);
+            assert_eq!(
+                sent["bootstrap_room"].as_u64(),
+                bootstrap.map(|bootstrap| bootstrap.room)
+            );
+        }
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(
+                r#"sgl_router_input_ids_forwarding_total{model_id="stub-model",outcome="forwarded"} 1"#
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn image_chat_keeps_todays_path_unless_every_condition_holds() {
+        use InputIdsForwarding::*;
+        let body = qwen_image_chat("what is this");
+        let typed = qwen_image_chat("what is <|image_pad|>");
+        let mut video = body.clone();
+        video["messages"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}));
+        let mut caller_ids = body.clone();
+        caller_ids["input_ids"] = json!([1, 2, 3]);
+        for (disable_ids, disable_image_ids, workers, request, expected) in [
+            (false, false, true, &body, Forwarded),
+            (false, false, false, &body, IneligibleMultimodal),
+            (false, true, true, &body, IneligibleMultimodal),
+            (true, false, true, &body, Disabled),
+            (true, true, true, &body, Disabled),
+            (false, false, true, &typed, IneligibleMultimodal),
+            (false, false, true, &video, IneligibleMultimodal),
+            (false, false, true, &caller_ids, IneligibleMultimodal),
+        ] {
+            let case = format!(
+                "disable_ids={disable_ids}, disable_image_ids={disable_image_ids}, \
+                 workers={workers}, request={request}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let preprocessor = qwen_image_ctx(dir.path(), |model| {
+                model.disable_input_ids_forwarding = disable_ids;
+                model.disable_image_input_ids_forwarding = disable_image_ids;
+            });
+            let mut prepared = prepare_chat(&preprocessor, request, workers);
+            assert_eq!(prepared.input_ids_forwarding, Some(expected), "{case}");
+            let sent: Value = serde_json::from_slice(
+                &prepared
+                    .outgoing_body(&MetricsRegistry::new(), None, None)
+                    .unwrap(),
+            )
+            .unwrap();
+            if expected == Forwarded {
+                assert_eq!(
+                    sent["input_ids"],
+                    json!(preprocessor
+                        .tokenizers()
+                        .encode_chat("stub-model", request)
+                        .unwrap()),
+                    "{case}"
+                );
+                continue;
+            }
+            assert_eq!(sent, *request, "{case}");
+            if request == &body {
+                assert_eq!(
+                    prepared.tokens.as_ref().unwrap().ids,
+                    preprocessor
+                        .tokenizers()
+                        .encode_chat_for_routing("stub-model", request)
+                        .unwrap(),
+                    "{case}"
+                );
+            }
         }
     }
 

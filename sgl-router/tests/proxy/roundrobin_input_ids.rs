@@ -46,6 +46,8 @@ fn config() -> Config {
             id: MODEL.into(),
             tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
             disable_input_ids_forwarding: false,
+            disable_image_input_ids_forwarding: false,
+            disable_decode_image_sizes: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),
@@ -625,5 +627,321 @@ async fn qwen38_chat_lowers_to_generate() {
         assert_eq!(body["require_reasoning"], thinking);
         assert_eq!(body["sampling_params"]["skip_special_tokens"], false);
         assert_eq!(body["sampling_params"]["stop"], Value::Null);
+    }
+}
+
+const QWEN_IMAGE_TEMPLATE: &str = concat!(
+    "{#- <function= <parameter= preserve_thinking Reasoning effort is set to -#}",
+    "{%- for m in messages -%}<|im_start|>{{ m.role }}\n",
+    "{% if m.content is string %}{{ m.content }}{% else %}",
+    "{%- for part in m.content %}{% if part.type == 'image' %}",
+    "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ part.text }}{% endif %}",
+    "{%- endfor %}{% endif %}<|im_end|>\n{% endfor -%}"
+);
+
+fn qwen_image_config() -> (tempfile::TempDir, Config) {
+    let mut tokenizer: Value = serde_json::from_str(
+        &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
+    )
+    .unwrap();
+    for (id, content) in (257..).zip([
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|vision_end|>",
+        "<|im_start|>",
+        "<|im_end|>",
+    ]) {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": id, "content": content, "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template": QWEN_IMAGE_TEMPLATE}).to_string(),
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(path.to_str().unwrap().into());
+    (dir, cfg)
+}
+
+fn image_profile(supports_image_input_ids: bool) -> EngineProfile {
+    EngineProfile {
+        supports_image_input_ids,
+        ..WireProtocol::default().into()
+    }
+}
+
+fn image_chat() -> Value {
+    json!({"model": MODEL, "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}}
+        ]},
+        {"role": "assistant", "content": "a cat"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "and this?"}
+        ]}
+    ]})
+}
+
+#[tokio::test]
+async fn image_chat_forwards_input_ids_only_while_the_worker_takes_them() {
+    let chat = image_chat();
+    for (supports, disable_ids, disable_image_ids, outcome) in [
+        (true, false, false, "forwarded"),
+        (false, false, false, "ineligible_multimodal"),
+        (true, false, true, "ineligible_multimodal"),
+        (true, true, false, "disabled"),
+    ] {
+        let (_dir, mut cfg) = qwen_image_config();
+        cfg.model.disable_input_ids_forwarding = disable_ids;
+        cfg.model.disable_image_input_ids_forwarding = disable_image_ids;
+        let mock = MockWorker::start(vec![]).await;
+        let ctx = build_ctx_with_profile(mock.url.clone(), cfg, image_profile(supports));
+        let image = ctx.preprocessor.tokenizers().media_token_ids()[0];
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MODEL, &chat)
+            .unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == image).count(), 2);
+        assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
+        let body = without_minted_rid(captured(&mock));
+        if outcome == "forwarded" {
+            assert_eq!(body["input_ids"], json!(ids));
+            assert_eq!(body["messages"], chat["messages"]);
+            let mut rest = body.clone();
+            rest.as_object_mut().unwrap().remove("input_ids");
+            assert_eq!(rest, chat);
+        } else {
+            assert_eq!(body, chat, "{outcome}");
+        }
+        let expected = format!(
+            r#"sgl_router_input_ids_forwarding_total{{model_id="{MODEL}",outcome="{outcome}"}} 1"#
+        );
+        let rendered = ctx.metrics.render();
+        assert!(
+            rendered.contains(&expected),
+            "missing {expected}; got:\n{rendered}"
+        );
+    }
+}
+
+async fn captured_eventually(mock: &MockWorker) -> Value {
+    for _ in 0..400 {
+        let body = mock.captured.lock().unwrap().last_body.clone();
+        if let Some(body) = body {
+            return serde_json::from_slice(&body).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no request body captured");
+}
+
+#[tokio::test]
+async fn pd_prefill_and_decode_get_the_same_image_chat_body() {
+    for (prefill_supports, decode_supports) in [(true, true), (true, false)] {
+        let prefill = MockWorker::start(vec![]).await;
+        let decode = MockWorker::start(vec![]).await;
+        let (_dir, cfg) = qwen_image_config();
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+        let registry = Arc::new(WorkerRegistry::default());
+        for (id, url, mode, bootstrap_port, supports) in [
+            (
+                "p1",
+                &prefill.url,
+                WorkerMode::Prefill,
+                Some(8997),
+                prefill_supports,
+            ),
+            ("d1", &decode.url, WorkerMode::Decode, None, decode_supports),
+        ] {
+            let spec = WorkerSpec {
+                id: WorkerId(id.into()),
+                url: url.clone(),
+                mode,
+                model_ids: vec![ModelId(MODEL.into())],
+                bootstrap_port,
+                ..Default::default()
+            };
+            registry
+                .add_with_cb(spec, None, image_profile(supports))
+                .unwrap();
+        }
+        let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+        let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
+        let ctx = Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies));
+        let chat = image_chat();
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MODEL, &chat)
+            .unwrap();
+        assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
+        let prefill_body = captured_eventually(&prefill).await;
+        let decode_body = captured_eventually(&decode).await;
+        assert_eq!(prefill_body, decode_body);
+        assert_eq!(prefill_body["messages"], chat["messages"]);
+        if decode_supports {
+            assert_eq!(prefill_body["input_ids"], json!(ids));
+        } else {
+            assert!(prefill_body.get("input_ids").is_none());
+        }
+    }
+}
+
+const MINIMAX_MODEL: &str = "minimax-tiny";
+
+const MINIMAX_IMAGE_TEMPLATE: &str = "{% for m in messages %}{% if m.content is string %}\
+    {{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+    {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
+
+fn minimax_image_config() -> (tempfile::TempDir, Config) {
+    let mut tokenizer: Value = serde_json::from_str(
+        &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
+    )
+    .unwrap();
+    for (id, content) in (257..).zip(["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["])
+    {
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": id, "content": content, "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, tokenizer.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template": MINIMAX_IMAGE_TEMPLATE}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "model_type": "minimax_m3_vl",
+            "architectures": ["MiniMaxM3SparseForConditionalGeneration"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.model.id = MINIMAX_MODEL.into();
+    cfg.model.tokenizer_path = Some(path.to_str().unwrap().into());
+    (dir, cfg)
+}
+
+fn png_data_url(width: u32, height: u32, exif_orientation: Option<u8>) -> String {
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        data.extend((body.len() as u32).to_be_bytes());
+        data.extend(kind);
+        data.extend(body);
+        data.extend([0; 4]);
+    };
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend(height.to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    if let Some(orientation) = exif_orientation {
+        let mut exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+        exif.extend([orientation, 0, 0, 0, 0, 0, 0]);
+        chunk(b"eXIf", &exif);
+    }
+    chunk(b"IEND", &[]);
+    format!("data:image/png;base64,{}", BASE64_STANDARD.encode(data))
+}
+
+fn minimax_image_chat(second: &str) -> Value {
+    json!({"model": MINIMAX_MODEL, "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": png_data_url(640, 480, None), "max_long_side_pixel": 448}}
+        ]},
+        {"role": "assistant", "content": "a cat"},
+        {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": second, "detail": "high"}},
+            {"type": "text", "text": "and this?"}
+        ]}
+    ]})
+}
+
+#[tokio::test]
+async fn pd_decode_gets_image_sizes_in_place_of_the_images() {
+    let rotated = png_data_url(300, 200, Some(6));
+    for (second, decode_sizes, disabled, outcome) in [
+        (rotated.as_str(), true, false, "sent"),
+        (rotated.as_str(), false, false, "decode_unsupported"),
+        (rotated.as_str(), true, true, "disabled"),
+        ("https://example.com/a.png", true, false, "not_inline"),
+    ] {
+        let case = format!("{outcome}, second={second:.40}");
+        let prefill = MockWorker::start(vec![]).await;
+        let decode = MockWorker::start(vec![]).await;
+        let (_dir, mut cfg) = minimax_image_config();
+        cfg.model.disable_decode_image_sizes = disabled;
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+        let registry = Arc::new(WorkerRegistry::default());
+        for (id, url, mode, bootstrap_port, sizes) in [
+            ("p1", &prefill.url, WorkerMode::Prefill, Some(8997), false),
+            ("d1", &decode.url, WorkerMode::Decode, None, decode_sizes),
+        ] {
+            let spec = WorkerSpec {
+                id: WorkerId(id.into()),
+                url: url.clone(),
+                mode,
+                model_ids: vec![ModelId(MINIMAX_MODEL.into())],
+                bootstrap_port,
+                ..Default::default()
+            };
+            let profile = EngineProfile {
+                supports_image_input_ids: true,
+                supports_image_sizes: sizes,
+                ..WireProtocol::default().into()
+            };
+            registry.add_with_cb(spec, None, profile).unwrap();
+        }
+        let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+        let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
+        let ctx = Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies));
+        let chat = minimax_image_chat(second);
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MINIMAX_MODEL, &chat)
+            .unwrap();
+        assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
+        let prefill_body = captured_eventually(&prefill).await;
+        let decode_body = captured_eventually(&decode).await;
+        assert_eq!(prefill_body["input_ids"], json!(ids), "{case}");
+        assert_eq!(prefill_body["messages"], chat["messages"], "{case}");
+        assert!(prefill_body.get("image_sizes").is_none(), "{case}");
+        if outcome == "sent" {
+            let mut expected = prefill_body.clone();
+            expected["messages"][0]["content"][1]["image_url"]["url"] = "data:,".into();
+            expected["messages"][2]["content"][0]["image_url"]["url"] = "data:,".into();
+            expected["image_sizes"] = json!([[640, 480], [300, 200, 6]]);
+            assert_eq!(decode_body, expected, "{case}");
+        } else {
+            assert_eq!(decode_body, prefill_body, "{case}");
+        }
+        let rendered = ctx.metrics.render();
+        let expected = format!(
+            r#"sgl_router_decode_image_sizes_total{{model_id="{MINIMAX_MODEL}",outcome="{outcome}"}} 1"#
+        );
+        assert!(rendered.contains(&expected), "{case}: {rendered}");
     }
 }

@@ -860,6 +860,55 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn image_input_ids_need_every_worker_of_the_model_to_take_them() {
+        let model = ModelId("stub-model".into());
+        let worker = |i: usize, mode: WorkerMode, takes: bool| {
+            let spec = crate::discovery::WorkerSpec {
+                id: WorkerId(format!("w{i}")),
+                url: format!("http://w{i}:30000"),
+                mode,
+                model_ids: vec![model.clone()],
+                ..Default::default()
+            };
+            let profile = crate::workers::EngineProfile {
+                supports_image_input_ids: takes,
+                ..crate::workers::EngineProfile::from(crate::workers::WireProtocol::default())
+            };
+            (spec, profile)
+        };
+        let ctx_with = |workers: &[(WorkerMode, bool)]| {
+            let ctx = AppContext::stub();
+            for (i, &(mode, takes)) in workers.iter().enumerate() {
+                let (spec, profile) = worker(i, mode, takes);
+                ctx.registry.add_with_cb(spec, None, profile).unwrap();
+            }
+            ctx
+        };
+        use WorkerMode::{Decode, Plain, Prefill};
+        for (workers, want) in [
+            (vec![(Plain, true)], true),
+            (vec![(Plain, true), (Plain, true)], true),
+            (vec![(Plain, true), (Plain, false)], false),
+            (vec![(Prefill, true), (Decode, true)], true),
+            (vec![(Prefill, true), (Decode, false)], false),
+            (vec![(Prefill, false), (Decode, true)], false),
+            (vec![], false),
+        ] {
+            let ctx = ctx_with(&workers);
+            assert_eq!(
+                workers_take_image_input_ids(&ctx, &model),
+                want,
+                "{workers:?}"
+            );
+        }
+        let ctx = ctx_with(&[(Plain, true)]);
+        assert!(!workers_take_image_input_ids(
+            &ctx,
+            &ModelId("other-model".into())
+        ));
+    }
+
+    #[test]
     fn max_body_bytes_resolves_from_the_env_value() {
         use std::ffi::OsStr;
         let resolve = |v: Option<&str>| resolve_max_body_bytes(v.map(OsStr::new));

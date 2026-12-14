@@ -47,6 +47,7 @@ def _serving(
         served_model_name="dummy",
         server_args=args,
         tokenizer=tokenizer,
+        mm_processor=None,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             vocab_size=len(tokenizer),
@@ -139,6 +140,101 @@ class TestHandlerRequestSemantics(CustomTestCase):
         self.assertEqual(
             [image.url for image in processed.image_data], [urls["a"], urls["b"]]
         )
+
+    def test_input_ids_request_carries_the_images_of_the_engine_render(self):
+        """A chat sent as input_ids plus its messages reaches a token-space
+        processor with the images, order and rejections of the engine's own
+        render; any other processor keeps today's text-only input_ids path."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+            TokenSpaceSGLangProcessor,
+        )
+
+        chat = _serving(self, self.tokenizer, is_multimodal=True)
+        token_space = TokenSpaceSGLangProcessor.__new__(TokenSpaceSGLangProcessor)
+        chat.tokenizer_manager.mm_processor = token_space
+        self.assertTrue(chat.collects_input_ids_images)
+        self.assertTrue(chat.supports_image_input_ids)
+        urls = [f"https://example.com/{i}.png" for i in range(4)]
+
+        def parts(text, url):
+            return [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]
+
+        calls = [
+            {
+                "id": name,
+                "type": "function",
+                "function": {"name": name, "arguments": "{}"},
+            }
+            for name in ("a", "b")
+        ]
+        body = dict(
+            model=MODEL,
+            messages=[
+                {"role": "system", "content": parts("sys", urls[0])},
+                {"role": "user", "content": parts("both?", urls[1])},
+                {"role": "assistant", "content": "", "tool_calls": calls},
+                {"role": "tool", "tool_call_id": "b", "content": parts("b", urls[3])},
+                {"role": "tool", "tool_call_id": "a", "content": parts("a", urls[2])},
+            ],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": name, "parameters": {"type": "object"}},
+                }
+                for name in ("a", "b")
+            ],
+            chat_template_kwargs={"thinking": True},
+        )
+        rendered, _ = chat._convert_to_internal_request(
+            ChatCompletionRequest(**deepcopy(body))
+        )
+        image_token_id = self._token("<｜deepseek_image｜>")
+        self.assertEqual(rendered.input_ids.count(image_token_id), len(urls))
+        routed, _ = chat._convert_to_internal_request(
+            ChatCompletionRequest(**deepcopy(body), input_ids=rendered.input_ids)
+        )
+        self.assertEqual([image.url for image in rendered.image_data], urls)
+        self.assertEqual([image.url for image in routed.image_data], urls)
+        self.assertEqual(routed.input_ids, rendered.input_ids)
+        for name in ("require_reasoning", "return_prompt_token_ids", "modalities"):
+            self.assertEqual(getattr(routed, name), getattr(rendered, name))
+        self.assertEqual(
+            {**routed.sampling_params, "stop": routed.sampling_params["stop"] or None},
+            rendered.sampling_params,
+        )
+
+        text_only = dict(body, messages=[{"role": "user", "content": "hi"}], tools=None)
+        routed, _ = chat._convert_to_internal_request(
+            ChatCompletionRequest(**text_only, input_ids=[1, 2, 3])
+        )
+        self.assertIsNone(routed.image_data)
+
+        rejected = dict(
+            body,
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": parts("drawn", urls[0])},
+                {"role": "user", "content": "again"},
+            ],
+        )
+        for fields in ({}, {"input_ids": [1, 2, 3]}):
+            with self.subTest(fields=fields):
+                with self.assertRaisesRegex(ValueError, "assistant message"):
+                    chat._convert_to_internal_request(
+                        ChatCompletionRequest(**deepcopy(rejected), **fields)
+                    )
+
+        chat.tokenizer_manager.mm_processor = None
+        self.assertFalse(chat.supports_image_input_ids)
+        routed, _ = chat._convert_to_internal_request(
+            ChatCompletionRequest(**deepcopy(body), input_ids=rendered.input_ids)
+        )
+        self.assertIsNone(routed.image_data)
+        self.assertEqual(routed.input_ids, rendered.input_ids)
 
     def test_quoted_image_placeholder_is_text(self):
         """A message that quotes the image placeholder renders it as text: the request

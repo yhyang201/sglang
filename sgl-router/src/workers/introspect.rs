@@ -926,6 +926,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_reads_supports_image_input_ids() {
+        for (body, want) in [
+            (json!({"supports_image_input_ids": true}), true),
+            (json!({"supports_image_input_ids": false}), false),
+            (json!({"supports_image_input_ids": "true"}), false),
+            (json!({"supports_image_input_ids": 1}), false),
+            (json!({"supports_image_input_ids": null}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supports_image_input_ids, want, "{body}");
+        }
+        let (url, _shutdown) = spawn_fake_worker(json!({
+            "supports_image_input_ids": "yes",
+            "prefill_answers_alone": true,
+            "dp_size": 4
+        }))
+        .await;
+        let info = fast_introspector().fetch(&url).await;
+        assert!(!info.supports_image_input_ids);
+        assert!(info.prefill_answers_alone);
+        assert_eq!(info.dp_ranks, 4);
+        let (url, _shutdown) = spawn_fake_worker_with_model_info(
+            json!({}),
+            Some(json!({"served_model_name": "m", "supports_image_input_ids": true})),
+        )
+        .await;
+        assert!(
+            !fast_introspector()
+                .fetch(&url)
+                .await
+                .supports_image_input_ids
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_supports_image_sizes() {
+        for (body, want) in [
+            (json!({"supports_image_sizes": true}), true),
+            (json!({"supports_image_sizes": false}), false),
+            (json!({"supports_image_sizes": "true"}), false),
+            (json!({"supports_image_sizes": 1}), false),
+            (json!({"supports_image_sizes": null}), false),
+            (json!({"supports_image_input_ids": true}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supports_image_sizes, want, "{body}");
+        }
+    }
+
+    #[tokio::test]
     async fn fetch_counts_dp_ranks() {
         for (body, want) in [
             (json!({"dp_size": 1, "attn_dp_size": 8}), 8),

@@ -221,6 +221,11 @@ class TestMiniMaxM31Processor(CustomTestCase):
         self.processor.IM_END_TOKEN_ID = 13
         self.processor.image_config = {}
         self.processor.video_config = {}
+        self.processor.disable_fast_image_processor = True
+        self.processor._feature_transport = SimpleNamespace(
+            keep_mm_features_on_device=False
+        )
+        self.processor.FEATURE_NAMES = []
         self.image = [12, 10, 10, 13]
         self.video = [20, 12, 11, 11, 13, 21, 12, 11, 11, 13]
         tokenizer = Mock()

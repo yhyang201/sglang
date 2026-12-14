@@ -10,7 +10,9 @@ context carries. The tokenizer comes from SGLang's `get_tokenizer`.
 
 MiniMax cases may also supply `chat_template` for a server-side template override.
 A fixture with `"multimodal": true` is served as a multimodal model and also
-records the image and video URLs the processor receives, in order.
+records the image and video URLs the processor receives, in order. A case with
+`with_images: true` (GLM-5.3, MiniMax-M3, Qwen3.8) is served the same way and
+records its image URLs.
 
 Run from rust/sglang-processor in a SGLang Python environment with the
 checkpoints cached:
@@ -96,7 +98,7 @@ def serving_chat(
     server.tool_call_parser = tool_call_parser
     server.reasoning_parser = None
     server._reasoning_detector = None
-    server.is_gpt_oss = server.is_gemma4 = False
+    server.is_gpt_oss = server.is_gemma4 = server.is_gigachat4 = False
     server.is_minimax_m3 = config.get("model_type") == "minimax_m3_vl"
     server.chat_encoding_spec = chat_encoding.resolve_chat_encoding_spec(
         hf_config=hf_config,
@@ -158,6 +160,7 @@ def generate(fixture_path):
         "default_chat_template_kwargs",
         "known_gap",
         "chat_template",
+        "with_images",
     )
     fixture["cases"] = [{k: c[k] for k in inputs if k in c} for c in fixture["cases"]]
     for case in fixture["cases"]:
@@ -175,6 +178,9 @@ def generate(fixture_path):
                 detect_jinja_template_content_format(template)
             )
         server.default_chat_template_kwargs = case.get("default_chat_template_kwargs")
+        server.tokenizer_manager.model_config.is_multimodal = fixture.get(
+            "multimodal", False
+        ) or case.get("with_images", False)
         try:
             request = ChatCompletionRequest(**copy.deepcopy(case["request"]))
             # Validation also rewrites tool schemas the prompt shows.
@@ -213,6 +219,8 @@ def generate(fixture_path):
                 image_data=media_urls(result.image_data),
                 video_data=media_urls(result.video_data),
             )
+        elif case.get("with_images"):
+            case["image_data"] = media_urls(result.image_data)
     keys = (
         "model",
         "revision",
