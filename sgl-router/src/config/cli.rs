@@ -86,6 +86,22 @@ pub struct ModelArgs {
     #[arg(long)]
     pub disable_input_ids_forwarding: bool,
 
+    #[arg(
+        long,
+        help = "Disable generated input_ids for chats with images; workers render and tokenize \
+                them, while routing still renders locally. --disable-input-ids-forwarding also \
+                disables it."
+    )]
+    pub disable_image_input_ids_forwarding: bool,
+
+    #[arg(
+        long,
+        help = "Send the PD decode worker the same chat-with-images body as prefill, images \
+                included, instead of each image's size. Either input_ids forwarding switch \
+                also disables it."
+    )]
+    pub disable_decode_image_sizes: bool,
+
     /// Encode backend for router tokenization. fast uses fastokens for encoding and HF for
     /// decoding, falling back to hf when fastokens cannot load the tokenizer.
     #[arg(long, value_enum, default_value = "hf", value_name = "BACKEND")]
@@ -726,6 +742,8 @@ impl Cli {
                 id: self.model.model_id,
                 aliases: self.model.model_alias,
                 disable_input_ids_forwarding: self.model.disable_input_ids_forwarding,
+                disable_image_input_ids_forwarding: self.model.disable_image_input_ids_forwarding,
+                disable_decode_image_sizes: self.model.disable_decode_image_sizes,
                 tokenizer: TokenizerConfig {
                     backend: self.model.tokenizer_backend,
                     l1_cache_mb: self.model.tokenizer_l1_cache_mb,

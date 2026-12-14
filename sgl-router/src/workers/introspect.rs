@@ -87,6 +87,8 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    pub supports_image_input_ids: bool,
+    pub supports_image_sizes: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -160,6 +162,12 @@ impl WorkerIntrospector {
             .as_ref()
             .filter(|info| info.get("incremental_streaming_output").is_some())
             .and_then(|info| OpenAiSettings::deserialize(info).ok());
+        let supports_image_input_ids = parsed
+            .as_ref()
+            .is_some_and(|info| info["supports_image_input_ids"] == true);
+        let supports_image_sizes = parsed
+            .as_ref()
+            .is_some_and(|info| info["supports_image_sizes"] == true);
         let parsed: ServerInfoBody = parsed
             .and_then(|info| {
                 serde_json::from_value(info)
@@ -220,6 +228,8 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            supports_image_input_ids,
+            supports_image_sizes,
         }
     }
 

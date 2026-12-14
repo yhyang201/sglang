@@ -63,6 +63,7 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
+    expands_image_placeholder_ids = True
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 

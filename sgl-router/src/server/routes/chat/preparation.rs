@@ -5,16 +5,19 @@
 //! chat completions, completions, the native `/generate` endpoint, embeddings,
 //! classify and rerank.
 
+use super::decode_images;
 use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
 pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
-use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
+use crate::server::metrics::{DecodeImageSizes, InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
+use crate::tokenizer::prompt::{
+    chat_tokens_for, has_caller_input_ids, request_tokens_for, RequestTokens,
+};
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -35,6 +38,7 @@ pub struct Preprocessor {
     sampling_overrides: SamplingOverrides,
     default_chat_template_kwargs: ChatTemplateKwargs,
     disable_input_ids_forwarding: bool,
+    disable_image_input_ids_forwarding: bool,
     metrics: Arc<MetricsRegistry>,
 }
 
@@ -49,6 +53,7 @@ impl Preprocessor {
             sampling_overrides: model.sampling_overrides.clone(),
             default_chat_template_kwargs: model.default_chat_template_kwargs.clone(),
             disable_input_ids_forwarding: model.disable_input_ids_forwarding,
+            disable_image_input_ids_forwarding: model.disable_image_input_ids_forwarding,
             metrics,
         }
     }
@@ -63,6 +68,12 @@ impl Preprocessor {
             return ForwardingScope::Never;
         }
         self.tokenizers.forwarding_scope(&model.0)
+    }
+
+    fn forwards_image_ids(&self, scope: ForwardingScope, workers_take_image_ids: bool) -> bool {
+        scope != ForwardingScope::Never
+            && !self.disable_image_input_ids_forwarding
+            && workers_take_image_ids
     }
 
     /// The `/generate` body and response builder SGLang's OpenAI layer would use,
@@ -281,11 +292,16 @@ pub(super) struct PreparedRequest {
     /// Media items of chat `messages`, `/generate` or typed `Generate` media
     /// fields, or multimodal embeddings and rerank inputs, for the access log.
     pub(super) media: MediaCounts,
-    /// Whether chat forwards `tokens` as `input_ids`; `None` for `/generate`,
-    /// embeddings, classify and rerank, which prepare their own body.
+    /// Whether chat forwards `tokens` as `input_ids` (`image_input_ids` for a chat
+    /// with images); `None` for `/generate`, embeddings, classify and rerank,
+    /// which prepare their own body.
     input_ids_forwarding: Option<InputIdsForwarding>,
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
+    image_input_ids: Option<Vec<u32>>,
+    image_sources: Vec<String>,
+    image_sizes: Option<Result<Vec<Value>, DecodeImageSizes>>,
+    image_sizes_booked: bool,
     parsed_body: Option<Value>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
@@ -307,6 +323,7 @@ impl Preprocessor {
         mut body: Bytes,
         needs_request_tokens: bool,
         strict_lowering: bool,
+        workers_take_image_ids: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -363,13 +380,31 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&self.tokenizers, &model, parsed_body));
+        let forwards_image_ids = forwarding_scope
+            .is_some_and(|scope| self.forwards_image_ids(scope, workers_take_image_ids));
+        let (tokens, image_chat) = match parsed_body.as_ref() {
+            Some(parsed_body) => {
+                chat_tokens_for(&self.tokenizers, &model, parsed_body, forwards_image_ids)
+            }
+            None => (None, None),
+        };
+        let (image_input_ids, image_sources) = match image_chat {
+            Some((ids, sources)) => (Some(ids), sources),
+            None => (None, Vec::new()),
+        };
         // Routing tokens can replace engine tokenization only for supported chat templates.
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
-        let input_tokens = input_token_count(tokens.as_ref(), &body);
+        let forwarding = forwarding_scope.map(|scope| {
+            input_ids_forwarding(
+                scope,
+                parsed_body.as_ref(),
+                tokens.as_ref(),
+                image_input_ids.is_some(),
+            )
+        });
+        let input_tokens = match &image_input_ids {
+            Some(ids) => ids.len().max(1),
+            None => input_token_count(tokens.as_ref(), &body),
+        };
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -399,6 +434,10 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            image_input_ids,
+            image_sources,
+            image_sizes: None,
+            image_sizes_booked: false,
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -515,6 +554,10 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            image_input_ids: None,
+            image_sources: Vec::new(),
+            image_sizes: None,
+            image_sizes_booked: false,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -644,6 +687,10 @@ impl Preprocessor {
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            image_input_ids: None,
+            image_sources: Vec::new(),
+            image_sizes: None,
+            image_sizes_booked: false,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -699,6 +746,10 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            image_input_ids: None,
+            image_sources: Vec::new(),
+            image_sizes: None,
+            image_sizes_booked: false,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -733,10 +784,10 @@ impl PreparedRequest {
             return Ok(self.body.clone());
         }
         let input_ids = self
-            .tokens
-            .as_ref()
-            .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded))
-            .map(|tokens| tokens.ids.as_slice());
+            .image_input_ids
+            .as_deref()
+            .or_else(|| self.tokens.as_ref().map(|tokens| tokens.ids.as_slice()))
+            .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded));
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
             &self.body,
@@ -756,6 +807,42 @@ impl PreparedRequest {
             }
         }
         Ok(body)
+    }
+
+    pub(super) fn decode_body(
+        &mut self,
+        metrics: &MetricsRegistry,
+        body: &Bytes,
+        decode_takes_sizes: bool,
+        disabled: bool,
+    ) -> Result<Bytes, ApiError> {
+        if self.image_input_ids.is_none()
+            || self.input_ids_forwarding != Some(InputIdsForwarding::Forwarded)
+        {
+            return Ok(body.clone());
+        }
+        let sizes = if disabled {
+            Err(DecodeImageSizes::Disabled)
+        } else if !decode_takes_sizes {
+            Err(DecodeImageSizes::DecodeUnsupported)
+        } else {
+            let sources = &self.image_sources;
+            self.image_sizes
+                .get_or_insert_with(|| decode_images::image_sizes(sources))
+                .clone()
+        };
+        let (outcome, decode_body) = match sizes {
+            Ok(sizes) => match decode_images::decode_body(body, &sizes)? {
+                Some(decode_body) => (DecodeImageSizes::Sent, decode_body),
+                None => (DecodeImageSizes::UnreadableHeader, body.clone()),
+            },
+            Err(outcome) => (outcome, body.clone()),
+        };
+        if !self.image_sizes_booked {
+            self.image_sizes_booked = true;
+            metrics.record_decode_image_sizes(&self.model.0, outcome);
+        }
+        Ok(decode_body)
     }
 }
 
@@ -1373,11 +1460,12 @@ fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
     request_tokens: Option<&RequestTokens>,
+    image_ids: bool,
 ) -> InputIdsForwarding {
     if scope == ForwardingScope::Never {
         return InputIdsForwarding::Disabled;
     }
-    if request_value.is_some_and(request_has_multimodal_content) {
+    if !image_ids && request_value.is_some_and(request_has_multimodal_content) {
         return InputIdsForwarding::IneligibleMultimodal;
     }
     let eligible = request_value.is_some_and(|v| {
@@ -1494,8 +1582,9 @@ fn request_has_non_text_content(value: &Value) -> bool {
 }
 
 /// Image, video, and audio content parts need the engine's multimodal
-/// processor, so such chats can never carry `input_ids`. Other non-string
-/// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
+/// processor, so such chats carry `input_ids` only when the router rendered
+/// their images and every worker expands them (`image_input_ids`). Other
+/// non-string parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
     value
         .get("messages")

@@ -410,6 +410,8 @@ pub struct ModelConfig {
     /// Disable router-generated input IDs for this model; keep routing tokenization.
     /// Use when workers have rendering defaults or template stops the router cannot see.
     pub disable_input_ids_forwarding: bool,
+    pub disable_image_input_ids_forwarding: bool,
+    pub disable_decode_image_sizes: bool,
     /// Encode backend and L1 cache for router tokenization.
     pub tokenizer: TokenizerConfig,
     pub policy: PolicyKind,

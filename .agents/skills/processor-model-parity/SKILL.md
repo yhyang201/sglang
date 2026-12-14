@@ -13,9 +13,13 @@ the implementation, and SGLang code exists only where the two differ.
 
 Scope: the request -> prompt -> token ids path, plus the checks that let hosts
 serve the model's OpenAI requests through `/generate` (see "OpenAI layer").
-Chat rendering with media is not covered here: `render_request` fails on media
-content parts, so hosts send those chats to the engine. The fixture generator
-serves every checkpoint text-only, so a media case records that rejection.
+Chat rendering with media is mostly not covered here: `render_request` fails on
+media content parts, so hosts send those chats to the engine, and a text-only
+fixture records that rejection. The exceptions are a fixture with
+`"multimodal": true`, and the `render_request_with_images` of GLM-5.3, MiniMax-M3
+and Qwen3.8, whose cases set `with_images: true` and record the image sources in
+placeholder order. sgl-router forwards the ids of such a chat, one placeholder
+(`image_token`) per image, to engines that expand the images themselves.
 
 Image preprocessing (`src/mm/`) has its own skill:
 [`processor-mm-parity`](../processor-mm-parity/SKILL.md).

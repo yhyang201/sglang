@@ -21,7 +21,7 @@ use crate::py::python_json_compact;
 use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
-const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
+pub(crate) const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
 const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
 const THINK_START_TOKEN: &str = "<think>";
 const THINK_END_TOKEN: &str = "</think>";

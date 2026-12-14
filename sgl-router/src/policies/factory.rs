@@ -339,6 +339,8 @@ mod tests {
                 id: id.into(),
                 tokenizer_path: Some("/tmp/x".into()),
                 disable_input_ids_forwarding: false,
+                disable_image_input_ids_forwarding: false,
+                disable_decode_image_sizes: false,
                 tokenizer: Default::default(),
                 policy,
                 decode_policy: Default::default(),

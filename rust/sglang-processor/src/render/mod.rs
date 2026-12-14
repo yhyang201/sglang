@@ -25,13 +25,13 @@ use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{extract_images, extract_videos};
 pub(crate) use self::models::deepseek_v4_thinking;
-pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_glm53, is_minimax_m3,
-    is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml, render_deepseek_v4,
-    render_glm53, render_kimi_k3, render_minimax_m3, render_qwen38, render_step3p5,
-    takes_content_parts,
+    DEEPSEEK_V4_IMAGE_TOKEN, MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort,
+    encode_tools_to_typescript, is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages,
+    prints_arguments_as_xml, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
+    render_qwen38, render_step3p5, takes_content_parts,
 };
+pub use self::models::{DeepSeekTokenizer, continues_final_message};
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
     deepseek_v4_continued_message, deepseek_v4_parse_start, deepseek_v4_special_tokens,
@@ -243,6 +243,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                None,
             )
             .map(text),
             ChatFormatter::Qwen38 {
@@ -265,10 +266,44 @@ impl ChatFormatter {
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(|error| match error {
-            RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-            RenderError::Failed(message) => TemplateError::Renderer { message },
-        })
+        .map_err(template_error)
+    }
+
+    pub fn render_request_with_images(
+        &self,
+        request: Value,
+        default_kwargs: &HashMap<String, Value>,
+    ) -> Result<(RenderedPrompt, String, Vec<String>), TemplateError> {
+        let mut images = Vec::new();
+        let (prompt, prefix) = match self {
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                xml_arguments,
+                content_parts,
+                message_context,
+            } => render_minimax_m3(
+                formatter,
+                *xml_arguments,
+                *content_parts,
+                message_context,
+                request,
+                default_kwargs,
+                Some(&mut images),
+            ),
+            _ => Err(RenderError::Declined("this formatter's images".into())),
+        }
+        .map_err(template_error)?;
+        Ok((RenderedPrompt::text(prompt), prefix, images))
+    }
+
+    pub fn image_token(&self) -> Option<&'static str> {
+        match self {
+            ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
+                Some(DEEPSEEK_V4_IMAGE_TOKEN)
+            }
+            ChatFormatter::MiniMaxM3 { .. } => Some(MINIMAX_M3_IMAGE_TOKEN),
+            _ => None,
+        }
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
@@ -511,6 +546,13 @@ pub(crate) enum RenderError {
     Declined(String),
     /// An invalid request, or one the template rejects.
     Failed(String),
+}
+
+fn template_error(error: RenderError) -> TemplateError {
+    match error {
+        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
+        RenderError::Failed(message) => TemplateError::Renderer { message },
+    }
 }
 
 impl From<String> for RenderError {

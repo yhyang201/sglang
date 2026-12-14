@@ -506,6 +506,40 @@ string content into arrays differently from the worker. The pinned Dynamo render
 its conversion flag, so the router cannot automatically block these templates.
 Detailed content-format parity coverage follows in #39133.
 
+A chat with images forwards `input_ids` as well when its model renders through
+`sglang_processor` (DeepSeek-V4 and V4.1, GLM-5.3, MiniMax-M3, Qwen3.8) and every
+worker of the model reports `"supports_image_input_ids": true` in `/server_info`:
+an engine whose multimodal processor declares that it expands one placeholder per
+image in caller ids (the legacy MiniMax-M3 processor and the token-space
+processor) and whose chat path collects the images of a request that carries
+`input_ids`. The ids hold one placeholder token per image,
+and `messages` reach the workers unchanged, images included; each worker, PD
+prefill and decode alike, loads the images, expands each placeholder and
+processes the images itself. The router does not fetch, decode or size images.
+Only `image_url` parts qualify. A chat with video, audio, `input_image` or `file`
+parts, a chat the renderer declines (on GLM-5.3, MiniMax-M3 and Qwen3.8, text
+that spells the image placeholder, for one), and a model with any worker that
+does not report the field go to the workers as before (`ineligible_multimodal`).
+`--disable-image-input-ids-forwarding` turns this off alone, and
+`--disable-input-ids-forwarding` turns it off too. Routing renders such chats
+either way, each image placeholder followed by its image's identity tag.
+
+In PD mode the decode worker of such a chat gets its images' sizes instead of the
+images: the prefill body with each `image_url` part's `url` replaced by `"data:,"`
+(its other fields, such as `max_long_side_pixel`, kept) and a top-level
+`image_sizes`, one `[width, height]` or `[width, height, orientation]` per image in
+placeholder order. The size is the one stored in the file header and the
+orientation is the EXIF value Pillow reads, or the XMP `tiff:Orientation` when the
+EXIF block has none; 1 is left out. The decode engine expands the ids from the
+sizes and builds image items without pixels; prefill gets the body it gets
+without this. The router sends sizes only when every decode worker of the model
+reports `"supports_image_sizes": true`, every image is an inline base64 `data:` URL
+whose PNG, JPEG, GIF, WebP or BMP header it can read, and
+`--disable-decode-image-sizes` is not set; otherwise decode gets the prefill body.
+`sgl_router_decode_image_sizes_total{model_id,outcome}` counts each such PD chat
+once: `sent`, or why not (`disabled`, `decode_unsupported`, `not_inline`,
+`unreadable_header`). The router does not fetch remote images.
+
 The Dynamo crates are pinned exactly and `Cargo.lock` is committed; CI builds
 with `--locked`, so rendered bytes cannot change without a reviewed diff.
 

@@ -34,6 +34,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
 )
 from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
+    ImageSize,
     configure_media_url_security,
     media_url_security_config,
 )
@@ -260,6 +261,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # process shares its GPU with the scheduler); the other outcome is a 500.
     retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
+    expands_image_placeholder_ids = False
+    expand_image_sizes = None
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False
@@ -747,15 +750,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if self.audio_config:
                 kwargs.setdefault("audio_kwargs", {}).update(self.audio_config)
 
-        processor_device = None
-        if (
-            hasattr(processor, "image_processor")
-            and isinstance(processor.image_processor, BaseImageProcessor)
-            and not self.disable_fast_image_processor
-        ):
-            processor_device = self._fast_image_processor_device(processor)
-            if processor_device is not None:
-                kwargs["device"] = processor_device
+        processor_device = self._image_processor_device(processor)
+        if processor_device is not None:
+            kwargs["device"] = processor_device
 
         # Long-video preprocessing stays on CPU to avoid competing with scheduler GPU pools.
         if videos and self.video_preprocessing_device is not None:
@@ -767,16 +764,37 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if bos and input_text.startswith(bos):
                 kwargs.setdefault("add_special_tokens", False)
 
-        return retry_on_cpu_after_gpu_oom(
-            lambda: self._call_processor(
-                processor, input_text, processor_device, kwargs
+        return self._call_with_cpu_fallback(
+            lambda device, kwargs: self._call_processor(
+                processor, input_text, device, kwargs
             ),
-            lambda: self._call_processor(
-                processor, input_text, "cpu", {**kwargs, "device": "cpu"}
-            ),
-            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            processor_device,
+            kwargs,
             what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
         )
+
+    def _image_processor_device(self, processor) -> Optional[str]:
+        if (
+            hasattr(processor, "image_processor")
+            and isinstance(processor.image_processor, BaseImageProcessor)
+            and not self.disable_fast_image_processor
+        ):
+            return self._fast_image_processor_device(processor)
+        return None
+
+    def _call_with_cpu_fallback(self, call, processor_device, kwargs, *, what: str):
+        return retry_on_cpu_after_gpu_oom(
+            lambda: call(processor_device, kwargs),
+            lambda: call("cpu", {**kwargs, "device": "cpu"}),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=what,
+        )
+
+    def _call_image_processor(self, processor, processor_device, kwargs) -> dict:
+        with self._temporary_fast_processor_cuda_pool(processor_device):
+            result = processor.image_processor(**kwargs)
+            self._move_processor_output_to_cpu(result)
+        return result
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         with self._temporary_fast_processor_cuda_pool(processor_device):
@@ -1631,6 +1649,16 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             output.padded_input_ids = output.build_padded_input_ids(
                 output.input_ids, output.mm_items
             )
+
+    def process_image_sizes(
+        self, *, input_ids: List[int], images: List[ImageSize]
+    ) -> MultimodalProcessorOutput:
+        output = self.expand_image_sizes(list(input_ids), images)
+        for item in output.mm_items:
+            if item.feature is not None or item.precomputed_embeddings is not None:
+                raise RuntimeError("Image size items must carry no pixel features")
+            item.set_identity(os.urandom(32))
+        return output
 
     def _prepare_mm_items_for_transport(
         self, mm_items: List[MultimodalDataItem]

@@ -48,12 +48,67 @@ pub fn request_tokens_for(
             });
         }
     }
+    prompt_text_tokens(tokenizers, model_id, value)
+}
+
+fn prompt_text_tokens(
+    tokenizers: &TokenizerRegistry,
+    model_id: &ModelId,
+    value: &serde_json::Value,
+) -> Option<RequestTokens> {
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
     Some(RequestTokens {
         ids,
         rendered_from_chat: false,
     })
+}
+
+const OTHER_MEDIA_PARTS: &[&str] = &[
+    "input_image",
+    "video_url",
+    "audio_url",
+    "input_audio",
+    "file",
+];
+
+pub fn is_image_chat(value: &serde_json::Value) -> bool {
+    let parts = value["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten();
+    let mut images = false;
+    for part in parts {
+        match part["type"].as_str() {
+            Some("image_url") => images = true,
+            Some(kind) if OTHER_MEDIA_PARTS.contains(&kind) => return false,
+            _ => {}
+        }
+    }
+    images
+}
+
+pub fn chat_tokens_for(
+    tokenizers: &TokenizerRegistry,
+    model_id: &ModelId,
+    value: &serde_json::Value,
+    forwards_images: bool,
+) -> (Option<RequestTokens>, Option<super::ImageInputIds>) {
+    if !forwards_images || has_caller_input_ids(value) || !is_image_chat(value) {
+        return (request_tokens_for(tokenizers, model_id, value), None);
+    }
+    match tokenizers.encode_image_chat(&model_id.0, value) {
+        Some((ids, forwarded)) => {
+            let tokens = RequestTokens {
+                ids,
+                rendered_from_chat: true,
+            };
+            (Some(tokens), forwarded)
+        }
+        None => (prompt_text_tokens(tokenizers, model_id, value), None),
+    }
 }
 
 /// Tokenizes text with the model tokenizer.

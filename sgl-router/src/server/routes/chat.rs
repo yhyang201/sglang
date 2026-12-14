@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
+mod decode_images;
 mod forward;
 mod openai;
 mod pd_metadata;
@@ -286,6 +287,8 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let workers_take_image_ids =
+                matches!(endpoint, Endpoint::Chat) && workers_take_image_input_ids(ctx, &model);
             ctx.preprocessor.openai(
                 model_openai_settings(ctx, &model).as_deref(),
                 path,
@@ -295,6 +298,7 @@ fn prepare_now<'a>(
                 body,
                 needs_tokens,
                 ctx.config.server.strict_openai_lowering,
+                workers_take_image_ids,
             )?
         }
         Endpoint::Generate => ctx.preprocessor.generate(model, body)?,
@@ -823,6 +827,16 @@ fn parse_optional_positive_f64_header(
         )));
     }
     Ok(Some(parsed))
+}
+
+fn workers_take_image_input_ids(ctx: &AppContext, model: &ModelId) -> bool {
+    let workers = ctx.registry.workers_for(model);
+    !workers.is_empty() && workers.iter().all(|w| w.supports_image_input_ids())
+}
+
+pub(super) fn decode_workers_take_image_sizes(ctx: &AppContext, model: &ModelId) -> bool {
+    let workers = ctx.registry.workers_for_mode(model, WorkerMode::Decode);
+    !workers.is_empty() && workers.iter().all(|w| w.supports_image_sizes())
 }
 
 /// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.

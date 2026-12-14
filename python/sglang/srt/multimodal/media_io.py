@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import BinaryIO, Dict, Optional, Sequence, Union
 from urllib.parse import unquote, urljoin, urlparse
 
+import msgspec
 import numpy as np
 import pybase64
 import requests
@@ -857,6 +858,21 @@ class ImageData:
     preprocess_kwargs: Optional[Dict] = None
     content_hash: Optional[str] = None
     max_long_side_pixel: Optional[int] = None
+
+
+class ImageSize(msgspec.Struct, frozen=True, kw_only=True):
+    width: int
+    height: int
+    options: ImageData
+
+
+def holds_image_sizes(image_data) -> bool:
+    if not isinstance(image_data, list):
+        return False
+    sizes = [isinstance(item, ImageSize) for item in image_data]
+    if any(sizes) and not all(sizes):
+        raise ValueError("image sizes cannot be mixed with images")
+    return any(sizes)
 
 
 GLM_MEDIA_CONFIG_KEYS = (

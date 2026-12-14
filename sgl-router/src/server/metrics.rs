@@ -45,6 +45,7 @@
 //! | `sgl_router_diverted_overlap_blocks` | Histogram | `model_id` |
 //! | `sgl_router_ingress_tokenize_errors_total` | Counter | `model_id` |
 //! | `sgl_router_input_ids_forwarding_total` | Counter | `model_id`, `outcome` |
+//! | `sgl_router_decode_image_sizes_total` | Counter | `model_id`, `outcome` |
 //! | `sgl_router_openai_route_total` | Counter | `model_id`, `outcome` |
 //! | `sgl_router_sampling_contract_rejections_total` | Counter | `param` |
 //! | `sgl_router_worker_control_operations_total` | Counter | `action`, `outcome` |
@@ -98,11 +99,13 @@
 //! `/v1/chat/completions` request, so `outcome!="forwarded"` over the sum is
 //! the share the engine tokenized itself:
 //!
-//! - `forwarded` — router-rendered `input_ids` replaced engine tokenization.
+//! - `forwarded` — router-rendered `input_ids` replaced engine tokenization,
+//!   including chats with images whose ids carry one placeholder per image.
 //! - `disabled` — forwarding is off for the model (`--disable-input-ids-forwarding`
 //!   or no chat formatter).
 //! - `ineligible_multimodal` — the chat carries image, video, or audio content
-//!   parts, which only the engine's multimodal processor can tokenize.
+//!   parts whose ids the router does not forward, so the engine's multimodal
+//!   processor tokenizes it.
 //! - `ineligible` — the forwarding guard excluded some other request shape
 //!   (tools, non-string content, caller `input_ids`, template controls, ...;
 //!   only caller `input_ids` on models that forward all text chats).
@@ -435,6 +438,27 @@ impl CacheAwareDecision {
 
 pub use crate::tokenizer::InputIdsForwarding;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeImageSizes {
+    Sent,
+    Disabled,
+    DecodeUnsupported,
+    NotInline,
+    UnreadableHeader,
+}
+
+impl DecodeImageSizes {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Disabled => "disabled",
+            Self::DecodeUnsupported => "decode_unsupported",
+            Self::NotInline => "not_inline",
+            Self::UnreadableHeader => "unreadable_header",
+        }
+    }
+}
+
 impl InputIdsForwarding {
     fn as_str(self) -> &'static str {
         match self {
@@ -509,6 +533,7 @@ pub struct MetricsRegistry {
     ingress_tokenize_errors_total: Mutex<HashMap<String, Arc<AtomicU64>>>,
     retries_total: Mutex<HashMap<String, Arc<AtomicU64>>>,
     input_ids_forwarding_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
+    decode_image_sizes_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
     openai_route_total: Mutex<HashMap<ModelOutcomeKey, Arc<AtomicU64>>>,
     sampling_contract_rejections_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     worker_control_operations_total: Mutex<HashMap<WorkerControlKey, Arc<AtomicU64>>>,
@@ -1036,6 +1061,20 @@ impl MetricsRegistry {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_decode_image_sizes(&self, model_id: &str, outcome: DecodeImageSizes) {
+        let key = ModelOutcomeKey {
+            model_id: model_id.to_owned(),
+            outcome: outcome.as_str(),
+        };
+        let mut guard = self.decode_image_sizes_total.lock();
+        let counter = guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        drop(guard);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Bump `sgl_router_sampling_contract_rejections_total{param}`.
     ///
     /// Recorded when the fleet-wide sampling contract refuses a request under
@@ -1543,6 +1582,12 @@ impl MetricsRegistry {
             "sgl_router_input_ids_forwarding_total",
             "Dispatched chat requests by whether router-rendered input_ids were forwarded to the engine (outcome=forwarded) or why not (disabled, ineligible_multimodal, ineligible, tokenize_failed).",
             &self.input_ids_forwarding_total,
+        );
+        render_model_outcomes(
+            &mut out,
+            "sgl_router_decode_image_sizes_total",
+            "PD chats with forwarded image input_ids by whether the decode worker got image sizes in place of the images (outcome=sent) or why it got the prefill body (disabled, decode_unsupported, not_inline, unreadable_header).",
+            &self.decode_image_sizes_total,
         );
         render_model_outcomes(
             &mut out,

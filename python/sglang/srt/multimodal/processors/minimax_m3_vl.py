@@ -16,7 +16,7 @@ from torchvision.transforms import InterpolationMode
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
-from sglang.srt.multimodal.media_io import ImageData, VideoData
+from sglang.srt.multimodal.media_io import ImageData, ImageSize, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -111,31 +111,51 @@ def _video_fps(item: Any) -> Any:
     return None
 
 
-def _resize_image_to_long_side(
-    image: Image.Image, factor: int, max_long_side_pixel: int
-) -> Image.Image:
-    width, height = image.size
-    new_h, new_w = _compute_aligned_size(height, width, factor, max_long_side_pixel)
+def _request_image_size(
+    height: int,
+    width: int,
+    max_long_side_pixel: Optional[int],
+    *,
+    factor: int,
+    max_pixels: Optional[int],
+) -> Tuple[int, int]:
+    if max_long_side_pixel is None and max_pixels is not None:
+        return smart_resize(
+            height=height, width=width, factor=factor, max_pixels=max_pixels
+        )
+    new_h, new_w = _compute_aligned_size(
+        height,
+        width,
+        factor,
+        DEFAULT_IMAGE_LONG_SIDE if max_long_side_pixel is None else max_long_side_pixel,
+    )
     if new_h * new_w > MAX_IMAGE_PIXELS:
         raise ValueError(
             f"image pixels exceed {MAX_IMAGE_PIXELS}, got {new_h * new_w} "
             f"({new_w}x{new_h})"
         )
-    if (new_w, new_h) == image.size:
-        return image
-    return image.resize((new_w, new_h), Image.Resampling.BICUBIC)
+    return new_h, new_w
+
+
+def _request_image_limits(image_data: list, num_images: int, factor: int) -> list:
+    limits = [
+        _check_max_long_side_pixel(_max_long_side_pixel(item), factor)
+        for item in image_data or []
+    ]
+    if len(limits) != num_images:
+        if any(limit is not None for limit in limits):
+            raise ValueError(
+                f"max_long_side_pixel needs one loaded image per image item, "
+                f"got {num_images} images for {len(limits)} items"
+            )
+        limits = [None] * num_images
+    return limits
 
 
 def _resize_image_to_max_pixels(
-    image: Image.Image, factor: int, max_pixels: int
+    image: Image.Image, new_height: int, new_width: int
 ) -> Image.Image:
     pixels = tvF.pil_to_tensor(image)
-    height, width = pixels.shape[-2:]
-    new_height, new_width = smart_resize(
-        height=height, width=width, factor=factor, max_pixels=max_pixels
-    )
-    if (new_height, new_width) == (height, width):
-        return image
     # Matches the HF torchvision backend; transforms v1 resize gives other pixels.
     resized = tvF.resize(
         pixels.unsqueeze(0),
@@ -312,17 +332,7 @@ def resize_images_for_request(
     # is resized here; one without the option uses DEFAULT_IMAGE_LONG_SIDE,
     # or the HF area cap when the server sets an image max_pixels.
     factor = image_processor.patch_size * image_processor.merge_size
-    limits = [
-        _check_max_long_side_pixel(_max_long_side_pixel(item), factor)
-        for item in image_data or []
-    ]
-    if len(limits) != len(images):
-        if any(limit is not None for limit in limits):
-            raise ValueError(
-                f"max_long_side_pixel needs one loaded image per image item, "
-                f"got {len(images)} images for {len(limits)} items"
-            )
-        limits = [None] * len(images)
+    limits = _request_image_limits(image_data, len(images), factor)
     resized = []
     for image, limit in zip(images, limits):
         if not isinstance(image, Image.Image):
@@ -330,16 +340,15 @@ def resize_images_for_request(
                 f"max_long_side_pixel requires raw image input, got "
                 f"{type(image).__name__}"
             )
-        if limit is None and max_pixels is not None:
-            resized.append(_resize_image_to_max_pixels(image, factor, max_pixels))
+        new_h, new_w = _request_image_size(
+            image.height, image.width, limit, factor=factor, max_pixels=max_pixels
+        )
+        if (new_w, new_h) == image.size:
+            resized.append(image)
+        elif limit is None and max_pixels is not None:
+            resized.append(_resize_image_to_max_pixels(image, new_h, new_w))
         else:
-            resized.append(
-                _resize_image_to_long_side(
-                    image,
-                    factor,
-                    DEFAULT_IMAGE_LONG_SIDE if limit is None else limit,
-                )
-            )
+            resized.append(image.resize((new_w, new_h), Image.Resampling.BICUBIC))
     return resized
 
 
@@ -531,6 +540,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         ).build(_processor)
 
     preserve_processor_input_ids = True
+    expands_image_placeholder_ids = True
 
     @cached_property
     def feature_dtype(self) -> torch.dtype:
@@ -564,7 +574,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     ):
         processor, _ = self._resolve_processor(processor)
         image_config = (
-            {**self.image_config, "do_resize": False}
+            {"do_resize": False, **self.image_config}
             if images_resized
             else self.image_config
         )
@@ -584,9 +594,20 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         # the entire prompt can change BPE boundaries and special-token IDs.
         result = {}
         if images:
+            processor_device = self._image_processor_device(processor)
+            image_kwargs = {"images": images, "return_tensors": "pt", **image_config}
+            if processor_device is not None:
+                image_kwargs["device"] = processor_device
+            if videos and self.video_preprocessing_device is not None:
+                image_kwargs["device"] = self.video_preprocessing_device
             result.update(
-                processor.image_processor(
-                    images=images, return_tensors="pt", **image_config
+                self._call_with_cpu_fallback(
+                    lambda device, kwargs: self._call_image_processor(
+                        processor, device, kwargs
+                    ),
+                    processor_device,
+                    image_kwargs,
+                    what=f"Multimodal preprocessing of {len(images)} image(s)",
                 )
             )
         if videos:
@@ -624,20 +645,10 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         ]
         # Checkpoint processors may define their own __call__ without the optional
         # replace_image_token/replace_video_token hooks, so build the text here.
-        replacements = {
-            self.IM_TOKEN_ID: [
-                self._encode_media_text(self._image_placeholder_text(grid))
-                for grid in ([] if image_grids is None else image_grids)
-            ],
-            self.VIDEO_TOKEN_ID: [
-                self._encode_media_text(self._video_placeholder_text(grid, timestamps))
-                for grid, timestamps in zip(
-                    [] if video_grids is None else video_grids, video_timestamps
-                )
-            ],
-        }
         output = expand_media_tokens(
-            ids, replacements, im_start_id=self.IM_START_TOKEN_ID
+            ids,
+            self._media_replacements(image_grids, video_grids, video_timestamps),
+            im_start_id=self.IM_START_TOKEN_ID,
         )
         result["input_ids"] = torch.tensor([output], dtype=torch.long)
         result["attention_mask"] = torch.ones_like(result["input_ids"])
@@ -727,19 +738,11 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     def get_mm_data(self, prompt, embeddings, **kwargs):
         image_grids = kwargs.get("img_grid_thw")
         video_grids = kwargs.get("video_grid_thw")
-        replacements = {
-            self.IM_TOKEN_ID: [
-                self._encode_media_text(self._image_placeholder_text(grid))
-                for grid in ([] if image_grids is None else image_grids)
-            ],
-            self.VIDEO_TOKEN_ID: [
-                self._encode_media_text(self._video_placeholder_text(grid, timestamps))
-                for grid, timestamps in zip(
-                    [] if video_grids is None else video_grids,
-                    kwargs.get("video_timestamps") or itertools.repeat(None),
-                )
-            ],
-        }
+        replacements = self._media_replacements(
+            image_grids,
+            video_grids,
+            kwargs.get("video_timestamps") or itertools.repeat(None),
+        )
         ids = (
             list(prompt)
             if isinstance(prompt, list)
@@ -757,6 +760,73 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                     [] if video_grids is None else [int(g[0]) for g in video_grids]
                 ),
             ),
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.VIDEO_TOKEN_ID,
+        )
+
+    def _media_replacements(
+        self, image_grids, video_grids, video_timestamps
+    ) -> Dict[int, List[List[int]]]:
+        return {
+            self.IM_TOKEN_ID: [
+                self._encode_media_text(self._image_placeholder_text(grid))
+                for grid in ([] if image_grids is None else image_grids)
+            ],
+            self.VIDEO_TOKEN_ID: [
+                self._encode_media_text(self._video_placeholder_text(grid, timestamps))
+                for grid, timestamps in zip(
+                    [] if video_grids is None else video_grids, video_timestamps
+                )
+            ],
+        }
+
+    def expand_image_sizes(
+        self, input_ids: List[int], images: List[ImageSize]
+    ) -> MultimodalProcessorOutput:
+        unsupported = set(self.image_config) - {"max_pixels", "min_pixels"}
+        if unsupported:
+            raise ValueError(
+                f"image sizes are not supported with image config {sorted(unsupported)}"
+            )
+        image_processor = self._processor.image_processor
+        patch_size = image_processor.patch_size
+        factor = patch_size * image_processor.merge_size
+        limits = _request_image_limits(
+            [image.options for image in images], len(images), factor
+        )
+        image_grids = []
+        for image, limit in zip(images, limits):
+            height, width = _request_image_size(
+                image.height,
+                image.width,
+                limit,
+                factor=factor,
+                max_pixels=self.image_config.get("max_pixels"),
+            )
+            image_grids.append([1, height // patch_size, width // patch_size])
+        image_grids = torch.tensor(image_grids, dtype=torch.long)
+        expanded = expand_media_tokens(
+            input_ids,
+            self._media_replacements(image_grids, None, []),
+            im_start_id=self.IM_START_TOKEN_ID,
+        )
+        offsets = self.get_mm_item_offsets(
+            input_ids=torch.tensor(expanded, dtype=torch.long),
+            mm_tokens=self.mm_tokens,
+            modality=Modality.IMAGE,
+        )
+        return MultimodalProcessorOutput(
+            input_ids=expanded,
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[offset],
+                    model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                )
+                for offset, grid in zip(offsets, image_grids)
+            ],
             im_start_id=self.IM_START_TOKEN_ID,
             im_end_id=self.IM_END_TOKEN_ID,
             im_token_id=self.IM_TOKEN_ID,

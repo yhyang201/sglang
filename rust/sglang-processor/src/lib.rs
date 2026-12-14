@@ -8,6 +8,7 @@
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
+mod image_header;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod kimi_k3_format;
 #[cfg(feature = "mm")]
@@ -35,6 +36,7 @@ pub use deepseek_output::{
     DeepSeekStopMatch, DeepSeekToolCall, DeepSeekToolCallDelta,
 };
 pub use error::ProcessorError;
+pub use image_header::{ImageHeader, read_image_header};
 #[cfg(feature = "mm")]
 pub use mm::{
     MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,

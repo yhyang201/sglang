@@ -12,8 +12,10 @@ mod step3p5;
 mod template_context;
 
 pub use self::deepseek_v4::DeepSeekTokenizer;
-pub(super) use self::deepseek_v4::render as render_deepseek_v4;
 pub(crate) use self::deepseek_v4::thinking as deepseek_v4_thinking;
+pub(super) use self::deepseek_v4::{
+    IMAGE_TOKEN as DEEPSEEK_V4_IMAGE_TOKEN, render as render_deepseek_v4,
+};
 #[cfg(feature = "openai")]
 pub(crate) use self::deepseek_v4::{
     continued_message as deepseek_v4_continued_message, parse_start as deepseek_v4_parse_start,
@@ -23,7 +25,8 @@ pub(super) use self::glm53::{is_glm53, render as render_glm53};
 pub(super) use self::kimi_k3::render as render_kimi_k3;
 pub(super) use self::kimi_k25::{deep_sort, encode_tools_to_typescript};
 pub(super) use self::minimax_m3::{
-    is_minimax_m3, prints_arguments_as_xml, render as render_minimax_m3,
+    IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, is_minimax_m3, prints_arguments_as_xml,
+    render as render_minimax_m3,
 };
 pub use self::pydantic_dump::continues_final_message;
 pub(crate) use self::pydantic_dump::pydantic_bool;

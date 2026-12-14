@@ -298,6 +298,15 @@ async fn dispatch_once<T: Transport>(
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
         engine_rid.as_deref(),
     )?;
+    let decode_body = match &pd {
+        Some(_) => request.decode_body(
+            &ctx.metrics,
+            &body,
+            super::decode_workers_take_image_sizes(ctx, &request.model),
+            ctx.config.model.disable_decode_image_sizes,
+        )?,
+        None => body.clone(),
+    };
     let prefill_leg = Leg::new(
         dp_aware,
         headers.clone(),
@@ -368,7 +377,7 @@ async fn dispatch_once<T: Transport>(
             let decode_leg = Leg::new(
                 dp_aware,
                 headers,
-                &body,
+                &decode_body,
                 &additions,
                 decode_rank,
                 prefill_rank,

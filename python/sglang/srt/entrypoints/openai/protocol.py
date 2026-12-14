@@ -67,6 +67,7 @@ from pydantic import (
     PrivateAttr,
     SerializationInfo,
     StrictBool,
+    StrictInt,
     field_serializer,
     field_validator,
     model_serializer,
@@ -1160,6 +1161,7 @@ class ChatCompletionRequest(PDRoutingFields):
     # tokenization entirely.  Messages are still used to derive stop tokens
     # and tool_call_constraint.
     input_ids: Optional[List[int]] = None
+    image_sizes: Optional[List[List[StrictInt]]] = None
 
     # For request id
     rid: Optional[Union[List[str], str]] = None

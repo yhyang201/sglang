@@ -143,6 +143,8 @@ from sglang.srt.entrypoints.server_utils import (
     build_model_info_fields,
     build_server_info,
     set_uvicorn_logging_configs,
+    supports_image_input_ids,
+    supports_image_sizes,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
 from sglang.srt.entrypoints.systemone.protocol import (
@@ -933,7 +935,18 @@ async def server_info(request: Request):
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
-                **build_server_info(server_args, _global_state.scheduler_info),
+                **build_server_info(
+                    server_args,
+                    _global_state.scheduler_info,
+                    supports_image_input_ids=supports_image_input_ids(
+                        mm_processor=_global_state.tokenizer_manager.mm_processor,
+                        collects_input_ids_images=request.app.state.openai_serving_chat.collects_input_ids_images,
+                    ),
+                    supports_image_sizes=supports_image_sizes(
+                        mm_processor=_global_state.tokenizer_manager.mm_processor,
+                        collects_input_ids_images=request.app.state.openai_serving_chat.collects_input_ids_images,
+                    ),
+                ),
                 "startup_time": _global_state.tokenizer_manager.startup_time,
                 "internal_states": internal_states,
                 "version": __version__,

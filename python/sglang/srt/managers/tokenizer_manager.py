@@ -176,6 +176,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.media_budget import media_budget
+from sglang.srt.multimodal.media_io import holds_image_sizes
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -1628,7 +1629,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     else (input_text or input_ids)
                 )
 
-                if (
+                if holds_image_sizes(obj.image_data):
+                    mm_inputs = self.mm_processor.process_image_sizes(
+                        input_ids=input_ids, images=obj.image_data
+                    )
+                elif (
                     not get_disagg().language_only
                     or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
                 ):
