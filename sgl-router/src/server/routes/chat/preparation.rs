@@ -12,6 +12,7 @@ pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
+use crate::server::mm_prefetch::may_carry_http_image;
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
@@ -296,6 +297,7 @@ pub(super) struct PreparedRequest {
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
     parsed_body: Option<Value>,
+    engine_body: Option<Bytes>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
@@ -409,6 +411,7 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -525,6 +528,7 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -654,6 +658,7 @@ impl Preprocessor {
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -709,6 +714,7 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -731,6 +737,43 @@ impl PreparedRequest {
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
+    pub(super) async fn prefetch_media(
+        &mut self,
+        ctx: &crate::server::app_context::AppContext,
+    ) -> Result<(), ApiError> {
+        let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
+            return Ok(());
+        };
+        if self.path != CHAT_PATH || self.body.is_empty() {
+            return Ok(());
+        }
+        let value = match self.parsed_body.take() {
+            Some(value) => value,
+            None if !may_carry_http_image(&self.body) => return Ok(()),
+            None => crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body))
+                .map_err(|_| {
+                    ApiError::BadRequest(
+                        "request body is not valid JSON; its image URLs cannot be checked".into(),
+                    )
+                })?,
+        };
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0).await? else {
+            self.parsed_body = Some(value);
+            return Ok(());
+        };
+        let (engine_body, value) = crate::off_worker::run(|| {
+            let mut value = value;
+            media.apply(&mut value);
+            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+        })
+        .map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
+        })?;
+        self.engine_body = Some(engine_body);
+        self.parsed_body = Some(value);
+        Ok(())
+    }
+
     /// The engine body for one dispatch attempt; each attempt brings its own
     /// bootstrap fields and rid.
     pub(super) fn outgoing_body(
@@ -749,7 +792,7 @@ impl PreparedRequest {
             .map(|tokens| tokens.ids.as_slice());
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
-            &self.body,
+            self.engine_body.as_ref().unwrap_or(&self.body),
             self.parsed_body.take(),
             input_ids,
             bootstrap,
