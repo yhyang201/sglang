@@ -154,6 +154,8 @@ mod tests {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            supports_image_input_ids: false,
+            supports_image_sizes: false,
         };
         Worker::with_cb_config(spec, None, profile)
     }

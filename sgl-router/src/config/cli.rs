@@ -3610,6 +3610,36 @@ mod tests {
         ]))
         .unwrap();
         assert!(disabled.model.disable_input_ids_forwarding);
+        assert!(!disabled.model.disable_image_input_ids_forwarding);
+    }
+
+    #[test]
+    fn image_input_ids_forwarding_can_be_disabled_for_the_model() {
+        let defaults = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
+        assert!(!defaults.model.disable_image_input_ids_forwarding);
+        let disabled = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--disable-image-input-ids-forwarding",
+        ]))
+        .unwrap();
+        assert!(disabled.model.disable_image_input_ids_forwarding);
+        assert!(!disabled.model.disable_input_ids_forwarding);
+    }
+
+    #[test]
+    fn decode_image_sizes_can_be_disabled_for_the_model() {
+        let defaults = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
+        assert!(!defaults.model.disable_decode_image_sizes);
+        let disabled = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--disable-decode-image-sizes",
+        ]))
+        .unwrap();
+        assert!(disabled.model.disable_decode_image_sizes);
+        assert!(!disabled.model.disable_image_input_ids_forwarding);
+        assert!(!disabled.model.disable_input_ids_forwarding);
     }
 
     #[test]

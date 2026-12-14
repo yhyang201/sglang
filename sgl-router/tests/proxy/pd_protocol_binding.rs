@@ -135,6 +135,8 @@ fn config() -> Config {
             id: "tiny".into(),
             tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
             disable_input_ids_forwarding: false,
+            disable_image_input_ids_forwarding: false,
+            disable_decode_image_sizes: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),

@@ -1581,6 +1581,283 @@ mod tests {
         );
     }
 
+    fn image_tokenizer(
+        dir: &std::path::Path,
+        tokens: &[&str],
+        special: bool,
+    ) -> (Arc<Tokenizer>, Vec<u32>) {
+        let mut cfg: JsonValue =
+            serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
+        for (id, content) in (257..).zip(tokens) {
+            cfg["added_tokens"].as_array_mut().unwrap().push(json!({
+                "id": id, "content": content, "special": special, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        }
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        let tokenizer = super::super::adapter::load(path.to_str().unwrap()).unwrap();
+        let ids = tokens
+            .iter()
+            .map(|token| tokenizer.token_to_id(token).unwrap().unwrap())
+            .collect();
+        (tokenizer, ids)
+    }
+
+    const GLM_IMAGE_TEMPLATE: &str = concat!(
+        "{#- [gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value> -#}",
+        "{%- for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}",
+        "{% else %}{% for p in m.content %}{% if p.type == 'image' %}",
+        "<|begin_of_image|><|image|><|end_of_image|>{% elif p.type == 'text' %}{{ p.text }}",
+        "{% endif %}{% endfor %}{% endif %}{% endfor %}"
+    );
+
+    const MINIMAX_IMAGE_TEMPLATE: &str = "{% for m in messages %}{% if m.content is string %}\
+        {{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[\
+        {% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}|{% endfor %}";
+
+    fn image_part(url: &str) -> JsonValue {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    type ImageFormatter = fn(&std::path::Path) -> (ChatFormatter, Arc<Tokenizer>);
+
+    fn qwen_image_formatter(dir: &std::path::Path) -> (ChatFormatter, Arc<Tokenizer>) {
+        let (tokenizer, _) = image_tokenizer(dir, &super::super::QWEN_IMAGE_TOKENS, true);
+        let formatter = jinja(json!({ "chat_template": super::super::QWEN_IMAGE_TEMPLATE }))
+            .with_image_token(&tokenizer);
+        (formatter, tokenizer)
+    }
+
+    fn glm_image_formatter(dir: &std::path::Path) -> (ChatFormatter, Arc<Tokenizer>) {
+        let (tokenizer, _) = image_tokenizer(
+            dir,
+            &[
+                "<|begin_of_image|>",
+                "<|image|>",
+                "<|end_of_image|>",
+                "<|video|>",
+            ],
+            false,
+        );
+        let formatter =
+            jinja(json!({ "chat_template": GLM_IMAGE_TEMPLATE })).with_image_token(&tokenizer);
+        (formatter, tokenizer)
+    }
+
+    fn minimax_image_formatter(dir: &std::path::Path) -> (ChatFormatter, Arc<Tokenizer>) {
+        let (tokenizer, _) = image_tokenizer(
+            dir,
+            &["]<]image[>[", "]<]start of image[>[", "]<]end of image[>["],
+            true,
+        );
+        let formatter = ChatFormatter::from_tokenizer_config_with_type(
+            json!({ "chat_template": MINIMAX_IMAGE_TEMPLATE }),
+            None,
+            Some("minimax_m3_vl"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_image_token(&tokenizer);
+        (formatter, tokenizer)
+    }
+
+    fn deepseek_image_formatter(dir: &std::path::Path) -> (ChatFormatter, Arc<Tokenizer>) {
+        let (tokenizer, _) = image_tokenizer(dir, &["<｜deepseek_image｜>"], true);
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"deepseek_v41","architectures":["DeepseekV4ForCausalLM"]}"#,
+        )
+        .unwrap();
+        let formatter = ChatFormatter::load("m", dir.join("tokenizer.json").to_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .with_image_token(&tokenizer);
+        (formatter, tokenizer)
+    }
+
+    #[test]
+    fn image_chats_forward_their_rendered_ids_with_one_placeholder_per_image() {
+        let urls = ["https://example.com/a.png", "data:image/png;base64,AAAA"];
+        let cases: [(ImageFormatter, JsonValue, String); 3] = [
+            (
+                qwen_image_formatter,
+                request(json!([
+                    {"role": "user", "content": [image_part(urls[0]), {"type": "text", "text": "a"}]},
+                    {"role": "assistant", "content": "b"},
+                    {"role": "user", "content": [image_part(urls[1])]}
+                ])),
+                {
+                    let image = "<|vision_start|><|image_pad|><|vision_end|>";
+                    format!(
+                        "<|im_start|>user\n{image}a<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n\
+                         <|im_start|>user\n{image}<|im_end|>\n"
+                    )
+                },
+            ),
+            (
+                glm_image_formatter,
+                request(json!([{"role": "user", "content": [
+                    {"type": "text", "text": "a"}, image_part(urls[0]), image_part(urls[1])
+                ]}])),
+                {
+                    let image = "<|begin_of_image|><|image|><|end_of_image|>";
+                    format!("<|user|>a{image}{image}")
+                },
+            ),
+            (
+                minimax_image_formatter,
+                request(json!([
+                    {"role": "user", "content": [image_part(urls[0]), {"type": "text", "text": "x"}]},
+                    {"role": "user", "content": [{"type": "text", "text": "z"}, image_part(urls[1])]}
+                ])),
+                "]<]image[>[x|z]<]image[>[|".to_owned(),
+            ),
+        ];
+        for (formatter, chat, prompt) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (formatter, tokenizer) = formatter(dir.path());
+            let image = formatter.image_token().unwrap();
+            let want = super::super::adapter::encode(&tokenizer, &prompt).unwrap();
+            assert_eq!(
+                want.iter().filter(|&&id| id == image).count(),
+                2,
+                "{prompt}"
+            );
+            assert_eq!(
+                formatter.encode(&tokenizer, &chat).unwrap(),
+                want,
+                "{prompt}"
+            );
+            let (routing, forwarded) = formatter.encode_image_chat(&tokenizer, &chat).unwrap();
+            assert_eq!(forwarded.as_ref(), Some(&want), "{prompt}");
+            let images: Vec<String> = urls.iter().map(|url| url.to_string()).collect();
+            assert_eq!(
+                routing,
+                super::super::tag_images(want.clone(), &[image], &images),
+                "{prompt}"
+            );
+            assert_eq!(
+                routing,
+                formatter.encode_for_routing(&tokenizer, &chat).unwrap(),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_ids_need_the_placeholder_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tokenizer, _) = image_tokenizer(dir.path(), &super::super::QWEN_IMAGE_TOKENS, true);
+        let formatter = jinja(json!({ "chat_template": super::super::QWEN_IMAGE_TEMPLATE }));
+        assert_eq!(formatter.image_token(), None);
+        let chat = request(json!([{"role": "user", "content": [
+            {"type": "text", "text": "a"}, image_part("https://example.com/a.png")
+        ]}]));
+        let ids = formatter.encode(&tokenizer, &chat).unwrap();
+        assert_eq!(
+            formatter.encode_image_chat(&tokenizer, &chat).unwrap(),
+            (ids.clone(), None)
+        );
+        let formatter = formatter.with_image_token(&tokenizer);
+        assert!(formatter
+            .encode_image_chat(&tokenizer, &chat)
+            .unwrap()
+            .1
+            .is_some());
+        for unrendered in [
+            json!([image_part("https://example.com/a.png"), {"type": "video_url", "video_url": {"url": "v"}}]),
+            json!([{"type": "input_image", "image_url": "https://example.com/a.png"}]),
+            json!([{"type": "image_url", "image_url": "https://example.com/a.png"}]),
+        ] {
+            let chat = request(json!([{"role": "user", "content": unrendered}]));
+            assert!(
+                !matches!(
+                    formatter.encode_image_chat(&tokenizer, &chat),
+                    Ok((_, Some(_)))
+                ),
+                "{chat}"
+            );
+        }
+    }
+
+    fn typed_placeholder_chat(spelling: &str, typed: usize, images: usize) -> JsonValue {
+        let mut parts =
+            vec![json!({"type": "text", "text": format!("a{}b", spelling.repeat(typed))})];
+        parts.extend((0..images).map(|i| image_part(&format!("https://example.com/{i}.png"))));
+        request(json!([{"role": "user", "content": parts}]))
+    }
+
+    fn check_typed_placeholders(
+        formatter: &ChatFormatter,
+        tokenizer: &Tokenizer,
+        spelling: &str,
+        typed_is_image: bool,
+    ) {
+        let image = formatter.image_token().unwrap();
+        for (typed, images) in [(1, 0), (2, 0), (1, 1), (2, 1), (1, 2), (0, 1), (0, 2)] {
+            let case = format!("{spelling}: {typed} typed, {images} images");
+            let chat = typed_placeholder_chat(spelling, typed, images);
+            let rendered = formatter.encode(tokenizer, &chat);
+            let routing = formatter.encode_for_routing(tokenizer, &chat);
+            let image_chat = formatter.encode_image_chat(tokenizer, &chat);
+            if typed_is_image && typed > 0 && images > 0 {
+                assert!(
+                    rendered.is_err() && routing.is_err() && image_chat.is_err(),
+                    "{case}"
+                );
+                continue;
+            }
+            let ids = rendered.unwrap();
+            let read_as_image = if typed_is_image { typed } else { 0 };
+            assert_eq!(
+                ids.iter().filter(|&&id| id == image).count(),
+                read_as_image + images,
+                "{case}"
+            );
+            let routing = routing.unwrap();
+            assert_eq!(
+                routing
+                    .iter()
+                    .filter(|&&id| id == super::super::MEDIA_TAG_MARK)
+                    .count(),
+                images,
+                "{case}"
+            );
+            let (tagged, forwarded) = image_chat.unwrap();
+            assert_eq!(tagged, routing, "{case}");
+            assert_eq!(forwarded, (images > 0).then(|| ids.clone()), "{case}");
+        }
+    }
+
+    #[test]
+    fn qwen_reads_a_typed_placeholder_as_the_image_token_and_never_forwards_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, tokenizer) = qwen_image_formatter(dir.path());
+        check_typed_placeholders(&formatter, &tokenizer, "<|image_pad|>", true);
+    }
+
+    #[test]
+    fn glm_reads_a_typed_placeholder_as_the_image_token_and_never_forwards_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, tokenizer) = glm_image_formatter(dir.path());
+        check_typed_placeholders(&formatter, &tokenizer, "<|image|>", true);
+    }
+
+    #[test]
+    fn minimax_reads_a_typed_placeholder_as_the_image_token_and_never_forwards_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, tokenizer) = minimax_image_formatter(dir.path());
+        check_typed_placeholders(&formatter, &tokenizer, "]<]image[>[", true);
+    }
+
+    #[test]
+    fn deepseek_reads_a_typed_placeholder_as_text_and_forwards_only_the_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, tokenizer) = deepseek_image_formatter(dir.path());
+        check_typed_placeholders(&formatter, &tokenizer, "<｜deepseek_image｜>", false);
+    }
+
     #[test]
     fn continuation_preserves_token_boundaries() {
         let dir = tempfile::tempdir().unwrap();
