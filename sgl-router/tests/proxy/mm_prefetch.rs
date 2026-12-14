@@ -1,0 +1,418 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::common::mock_worker::MockWorker;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use bytes::Bytes;
+use serde_json::{json, Value};
+use sgl_router::config::{
+    Config, DiscoveryBackend, InflightLoadConfig, MmPrefetchConfig, ModelConfig,
+    ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, StaticUrlsDiscoveryConfig,
+};
+use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
+use sgl_router::policies::factory::build_registry_with_defaults;
+use sgl_router::proxy::Proxy;
+use sgl_router::server::app::build_router;
+use sgl_router::server::app_context::AppContext;
+use sgl_router::server::mm_prefetch::MmPrefetcher;
+use sgl_router::tokenizer::TokenizerRegistry;
+use sgl_router::workers::WorkerRegistry;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+
+fn config(mm_prefetch: MmPrefetchConfig) -> Config {
+    Config {
+        server: ServerConfig {
+            host: "0".into(),
+            port: 0,
+            ..Default::default()
+        },
+        observability: ObservabilityConfig::default(),
+        model: ModelConfig {
+            aliases: Vec::new(),
+            id: "tiny".into(),
+            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            disable_input_ids_forwarding: false,
+            tokenizer: Default::default(),
+            policy: PolicyKind::RoundRobin,
+            decode_policy: Default::default(),
+            dp_aware: false,
+            dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
+            bucket_config: None,
+            reorg_buckets: None,
+            reorg_admission: Default::default(),
+            circuit_breaker: None,
+            cache_aware: None,
+            sticky: None,
+            affinity: None,
+            fused: None,
+            eligibility: None,
+            sampling_overrides: Default::default(),
+            default_chat_template_kwargs: Default::default(),
+        },
+        discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
+            urls: vec!["http://placeholder:0".into()],
+        }),
+        proxy: ProxyConfig {
+            mm_prefetch,
+            ..Default::default()
+        },
+        router_inflight_load: InflightLoadConfig::default(),
+    }
+}
+
+fn enabled() -> MmPrefetchConfig {
+    MmPrefetchConfig {
+        timeout_secs: 5,
+        allow_private_media_hosts: true,
+        ..Default::default()
+    }
+}
+
+fn public_only() -> MmPrefetchConfig {
+    MmPrefetchConfig {
+        allow_private_media_hosts: false,
+        ..enabled()
+    }
+}
+
+fn disabled() -> MmPrefetchConfig {
+    MmPrefetchConfig {
+        enabled: false,
+        ..Default::default()
+    }
+}
+
+fn build_ctx(mm_prefetch: MmPrefetchConfig, specs: Vec<WorkerSpec>) -> Arc<AppContext> {
+    let cfg = config(mm_prefetch);
+    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+    let registry = Arc::new(WorkerRegistry::default());
+    for spec in specs {
+        registry.add(spec).unwrap();
+    }
+    let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+    let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
+    let mut ctx = AppContext::new(cfg, tokenizers, proxy, registry, policies);
+    let prefetch = &ctx.config.proxy.mm_prefetch;
+    ctx.mm_prefetch = prefetch
+        .enabled
+        .then(|| Arc::new(MmPrefetcher::new(prefetch.clone(), Arc::clone(&ctx.metrics)).unwrap()));
+    Arc::new(ctx)
+}
+
+fn plain(worker: &MockWorker) -> Vec<WorkerSpec> {
+    vec![WorkerSpec {
+        id: WorkerId("w1".into()),
+        url: worker.url.clone(),
+        mode: WorkerMode::Plain,
+        model_ids: vec![ModelId("tiny".into())],
+        ..Default::default()
+    }]
+}
+
+struct ImageHost {
+    base: String,
+    hits: Arc<AtomicUsize>,
+}
+
+async fn image_host(png: Vec<u8>) -> ImageHost {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let app = axum::Router::new().fallback(move || {
+        let counter = Arc::clone(&counter);
+        let png = png.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ([("content-type", "image/png")], png)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    ImageHost { base, hits }
+}
+
+fn png(tag: u8) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&[tag; 8]);
+    bytes
+}
+
+fn png_data_url(bytes: &[u8]) -> String {
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn client_body(image: &str) -> Vec<u8> {
+    format!(
+        r#"{{ "model" : "tiny", "rid": "client-1",  "messages": [ {{"role":"user", "content": [
+            {{"type":"text","text":"what is this?"}},
+            {{"type":"image_url", "image_url": {{"url": "{image}"}} }} ] }} ] }}"#
+    )
+    .into_bytes()
+}
+
+async fn post_chat(app: &axum::Router, body: &[u8]) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn last_body(worker: &MockWorker) -> Option<Bytes> {
+    worker.captured.lock().unwrap().last_body.clone()
+}
+
+async fn await_body(worker: &MockWorker) -> Bytes {
+    let start = Instant::now();
+    loop {
+        if let Some(body) = last_body(worker) {
+            return body;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "no body captured");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn prefetch_total(ctx: &AppContext, outcome: &str) -> u64 {
+    let needle = format!("sgl_router_mm_prefetch_total{{outcome=\"{outcome}\"}} ");
+    ctx.metrics
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(needle.as_str()).map(str::to_owned))
+        .map_or(0, |value| value.parse().unwrap())
+}
+
+fn with_data_url(body: &[u8], data_url: String) -> Value {
+    let mut want: Value = serde_json::from_slice(body).unwrap();
+    want["messages"][0]["content"][1]["image_url"]["url"] = json!(data_url);
+    want
+}
+
+#[tokio::test]
+async fn disabled_forwards_the_body_byte_identical() {
+    let host = image_host(png(1)).await;
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(disabled(), plain(&worker));
+    assert!(ctx.mm_prefetch.is_none());
+    let app = build_router(ctx);
+    let body = client_body(&format!("{}/blobs/a?sig=1", host.base));
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    assert_eq!(last_body(&worker), Some(Bytes::from(body)));
+    assert_eq!(host.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn enabled_without_http_images_is_byte_identical() {
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(MmPrefetchConfig::default(), plain(&worker));
+    assert!(ctx.mm_prefetch.is_some());
+    let app = build_router(ctx);
+    let body = client_body("data:image/png;base64,iVBORw0KGgo=");
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    assert_eq!(last_body(&worker), Some(Bytes::from(body)));
+}
+
+#[tokio::test]
+async fn http_image_is_forwarded_as_a_data_url_and_cached_by_whole_url() {
+    let host = image_host(png(9)).await;
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(enabled(), plain(&worker));
+    let app = build_router(Arc::clone(&ctx));
+
+    for sig in ["s1", "s1", "s2"] {
+        let body = client_body(&format!("{}/blobs/k3.A?sig={sig}&exp=1", host.base));
+        assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK, "sig={sig}");
+        let sent: Value = serde_json::from_slice(&last_body(&worker).unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            with_data_url(&body, png_data_url(&png(9))),
+            "sig={sig}"
+        );
+    }
+    assert_eq!(host.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(prefetch_total(&ctx, "ok"), 2);
+    assert_eq!(prefetch_total(&ctx, "cache_hit"), 1);
+}
+
+#[tokio::test]
+async fn failed_prefetch_is_400_and_never_dispatches() {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(
+        MmPrefetchConfig {
+            retries: 1,
+            ..enabled()
+        },
+        plain(&worker),
+    );
+    let app = build_router(Arc::clone(&ctx));
+    let body = client_body(&format!("{base}/blobs/a?sig=SECRET"));
+    let (status, err) = post_chat(&app, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("Could not load media {base}/blobs/a: ")),
+        "{message}"
+    );
+    assert!(!message.contains("SECRET"), "{message}");
+    assert!(!message.contains("os error"), "{message}");
+    assert_eq!(err["error"]["code"], "media_load_failed");
+    assert!(last_body(&worker).is_none());
+    assert_eq!(prefetch_total(&ctx, "failed"), 1);
+}
+
+#[tokio::test]
+async fn private_target_is_400_and_never_dispatches() {
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(public_only(), plain(&worker));
+    let app = build_router(Arc::clone(&ctx));
+    let body = client_body("http://127.0.0.1:30000/start_profile?x=1");
+    let (status, err) = post_chat(&app, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err["error"]["message"],
+        "Could not load media http://127.0.0.1:30000/start_profile: URL not allowed"
+    );
+    assert_eq!(err["error"]["code"], "media_load_failed");
+    assert!(last_body(&worker).is_none());
+    assert_eq!(prefetch_total(&ctx, "blocked"), 1);
+}
+
+#[tokio::test]
+async fn a_listed_media_domain_may_be_private() {
+    let host = image_host(png(3)).await;
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(
+        MmPrefetchConfig {
+            allowed_media_domains: vec!["127.0.0.1".into()],
+            ..public_only()
+        },
+        plain(&worker),
+    );
+    let app = build_router(ctx);
+    let body = client_body(&format!("{}/a.png", host.base));
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    let sent: Value = serde_json::from_slice(&last_body(&worker).unwrap()).unwrap();
+    assert_eq!(sent, with_data_url(&body, png_data_url(&png(3))));
+}
+
+#[tokio::test]
+async fn an_unlisted_host_is_400_when_media_domains_are_set() {
+    let host = image_host(png(4)).await;
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(
+        MmPrefetchConfig {
+            allowed_media_domains: vec!["images.example.com".into()],
+            ..enabled()
+        },
+        plain(&worker),
+    );
+    let app = build_router(Arc::clone(&ctx));
+    let body = client_body(&format!("{}/a.png", host.base));
+    let (status, err) = post_chat(&app, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "media_load_failed");
+    assert_eq!(host.hits.load(Ordering::SeqCst), 0);
+    assert!(last_body(&worker).is_none());
+}
+
+#[tokio::test]
+async fn escaped_private_target_is_still_400() {
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(public_only(), plain(&worker));
+    let app = build_router(Arc::clone(&ctx));
+    let body = br#"{"model":"tiny","messages":[{"role":"user","content":[
+        {"type":"image\u005furl","image\u005furl":{"url":"http\u003a//127.0.0.1:30000/start_profile"}}]}]}"#;
+    let (status, err) = post_chat(&app, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"]["code"], "media_load_failed");
+    assert!(last_body(&worker).is_none());
+    assert_eq!(prefetch_total(&ctx, "blocked"), 1);
+}
+
+#[tokio::test]
+async fn filter_and_parser_bypasses_are_400() {
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(public_only(), plain(&worker));
+    let app = build_router(Arc::clone(&ctx));
+    for (body, code) in [
+        (
+            &br#"{"model":"tiny","messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"http:/\/127.0.0.1:30000/start_profile"}}]}]}"#[..],
+            "media_load_failed",
+        ),
+        (
+            &br#"{"model":"tiny","x":NaN,"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"http://127.0.0.1:30000/start_profile"}}]}]}"#[..],
+            "",
+        ),
+    ] {
+        let (status, err) = post_chat(&app, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        if !code.is_empty() {
+            assert_eq!(err["error"]["code"], code, "{err}");
+        }
+    }
+    assert!(last_body(&worker).is_none());
+}
+
+#[tokio::test]
+async fn pd_legs_receive_one_identical_rewritten_body() {
+    let host = image_host(png(5)).await;
+    let prefill = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(
+        enabled(),
+        vec![
+            WorkerSpec {
+                id: WorkerId("p1".into()),
+                url: prefill.url.clone(),
+                mode: WorkerMode::Prefill,
+                model_ids: vec![ModelId("tiny".into())],
+                bootstrap_port: Some(8997),
+                ..Default::default()
+            },
+            WorkerSpec {
+                id: WorkerId("d1".into()),
+                url: decode.url.clone(),
+                mode: WorkerMode::Decode,
+                model_ids: vec![ModelId("tiny".into())],
+                ..Default::default()
+            },
+        ],
+    );
+    let app = build_router(ctx);
+    let body = client_body(&format!("{}/blobs/a?sig=1", host.base));
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    let prefill_body = await_body(&prefill).await;
+    let decode_body = await_body(&decode).await;
+    assert_eq!(prefill_body, decode_body);
+    let sent: Value = serde_json::from_slice(&decode_body).unwrap();
+    assert_eq!(
+        sent["messages"][0]["content"][1]["image_url"]["url"],
+        json!(png_data_url(&png(5)))
+    );
+    assert!(sent.get("bootstrap_room").is_some());
+    assert_eq!(host.hits.load(Ordering::SeqCst), 1);
+}

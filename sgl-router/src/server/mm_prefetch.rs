@@ -992,3 +992,6 @@ impl MediaCache {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
