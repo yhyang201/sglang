@@ -14,6 +14,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_indices,
 )
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
+from sglang.srt.managers.mm_feature_release import release_inserted_mm_features
 from sglang.srt.mem_cache.allocator.page_interleave import (
     PageInterleavePoolAllocator,
     page_interleave_shard_size,
@@ -299,9 +300,7 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
             req.multimodal_inputs is not None
             and envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get()
         ):
-            from sglang.srt.managers.mm_utils import release_inserted_mm_features
-
-            release_inserted_mm_features(req, tree_cache)
+            release_inserted_mm_features(req=req, tree_cache=tree_cache)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 
