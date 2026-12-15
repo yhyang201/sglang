@@ -88,6 +88,7 @@ pub struct ServerInfo {
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
+    pub server_info_missing: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -157,6 +158,7 @@ impl WorkerIntrospector {
         // A worker that answers one endpoint and not the other still gets
         // registered with whatever did answer.
         // Parsed apart, so an engine that reports them oddly loses only OpenAI lowering.
+        let server_info_missing = parsed.is_none();
         let openai = parsed
             .as_ref()
             .filter(|info| info.get("incremental_streaming_output").is_some())
@@ -225,8 +227,13 @@ impl WorkerIntrospector {
                 crate::workers::worker::MediaUrlPolicy {
                     allowed_domains: parsed.allowed_media_domains.unwrap_or_default(),
                     allow_private,
+                    max_file_bytes: parsed
+                        .media_url_max_file_size_mb
+                        .filter(|&mb| mb > 0)
+                        .map(|mb| mb.saturating_mul(1 << 20)),
                 }
             }),
+            server_info_missing,
         }
     }
 
@@ -462,6 +469,8 @@ struct ServerInfoBody {
     allowed_media_domains: Option<Vec<String>>,
     #[serde(default)]
     allow_private_media_hosts: Option<bool>,
+    #[serde(default)]
+    media_url_max_file_size_mb: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

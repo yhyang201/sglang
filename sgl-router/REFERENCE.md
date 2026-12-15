@@ -366,7 +366,7 @@ Prefetch is on by default; `--disable-mm-prefetch` turns it off, and then the
 router forwards bodies unchanged. The settings:
 
 - `--mm-prefetch-timeout-secs` (20): one download attempt, from connect to the
-  end of the body.
+  end of the body, across all of its redirects.
 - `--mm-prefetch-retries` (3): more attempts after connection, timeout and body
   errors and HTTP 5xx, 408 and 429. Each retry uses a new connection. First
   attempts reuse idle connections (HTTP/2 when the host offers it). The router
@@ -375,7 +375,8 @@ router forwards bodies unchanged. The settings:
   are refused.
 - `--mm-prefetch-max-image-bytes` (20 MiB) and
   `--mm-prefetch-max-request-bytes` (64 MiB): the largest image, and the largest
-  total per request. The total counts an image once for each part that names
+  total per request. When the engines report a smaller
+  `--media-url-max-file-size-mb`, that smaller value is the image limit. The total counts an image once for each part that names
   it, because the body carries it that many times.
 - `--mm-prefetch-max-images` (256): the most images one request may download.
   Cache hits do not count.
@@ -394,7 +395,8 @@ router forwards bodies unchanged. The settings:
   the engine still matches the image by its bytes. The image host's
   `Cache-Control` applies: `no-store`, `no-cache`, `private` and
   `Pragma: no-cache` keep a response out of the cache, and `s-maxage` or
-  `max-age` (less `Age`) shortens its lifetime. A response without these
+  `max-age` (less `Age`) shortens its lifetime. Every redirect on the way
+  counts: the shortest lifetime of the chain applies to the requested URL. A response without these
   headers is kept for the TTL, so an image that changes under the same URL
   must send one of them.
 
@@ -403,7 +405,10 @@ network, so the router applies the engines' own media URL policy. It reads
 `allowed_media_domains` and `allow_private_media_hosts` from each engine's
 `/server_info`, and prefetches only when every engine of the model reports the
 same values; otherwise it forwards the request unchanged and the engines
-download the images themselves, as before. There is no router flag for the
+download the images themselves, as before. The workers are checked again when a
+request is dispatched: a worker that joined during the download, with another
+policy or none, gets the original request. A worker whose `/server_info` did not
+answer is asked again on the next reconcile pass. There is no router flag for the
 policy: `--allowed-media-domains` and `--allow-private-media-hosts` on the
 engines decide it for both. The address table is a copy of
 `python/sglang/srt/multimodal/media_networks.json`, which a router test keeps

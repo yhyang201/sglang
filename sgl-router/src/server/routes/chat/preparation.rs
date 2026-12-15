@@ -19,6 +19,7 @@ use crate::tokenizer::prompt::{
     has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
 };
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
+use crate::workers::{MediaUrlPolicy, Worker};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
@@ -297,11 +298,16 @@ pub(super) struct PreparedRequest {
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
     parsed_body: Option<Value>,
-    engine_body: Option<Bytes>,
+    engine_body: Option<EngineBody>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
     pub(super) prefill_metadata: PrefillMetadata,
+}
+
+struct EngineBody {
+    bytes: Bytes,
+    policy: MediaUrlPolicy,
 }
 
 impl Preprocessor {
@@ -765,7 +771,7 @@ impl PreparedRequest {
             self.parsed_body = Some(value);
             return Ok(());
         };
-        let (engine_body, value) = crate::off_worker::run(|| {
+        let (bytes, value) = crate::off_worker::run(|| {
             let mut value = value;
             media.apply(&mut value);
             serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
@@ -773,9 +779,20 @@ impl PreparedRequest {
         .map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
         })?;
-        self.engine_body = Some(engine_body);
+        self.engine_body = Some(EngineBody { bytes, policy });
         self.parsed_body = Some(value);
         Ok(())
+    }
+
+    pub(super) fn keep_prefetch_for<'w>(&mut self, mut workers: impl Iterator<Item = &'w Worker>) {
+        let Some(engine_body) = &self.engine_body else {
+            return;
+        };
+        if workers.all(|worker| worker.media_url_policy() == Some(&engine_body.policy)) {
+            return;
+        }
+        self.engine_body = None;
+        self.parsed_body = None;
     }
 
     /// The engine body for one dispatch attempt; each attempt brings its own
@@ -796,7 +813,9 @@ impl PreparedRequest {
             .map(|tokens| tokens.ids.as_slice());
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
-            self.engine_body.as_ref().unwrap_or(&self.body),
+            self.engine_body
+                .as_ref()
+                .map_or(&self.body, |engine_body| &engine_body.bytes),
             self.parsed_body.take(),
             input_ids,
             bootstrap,
