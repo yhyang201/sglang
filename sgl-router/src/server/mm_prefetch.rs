@@ -61,6 +61,8 @@ impl std::fmt::Debug for MmPrefetcher {
 
 struct PolicyClients {
     policy: Arc<MediaPolicy>,
+    max_image_bytes: u64,
+    cache_scope: String,
     pooled: reqwest::Client,
     fresh: reqwest::Client,
 }
@@ -167,12 +169,19 @@ impl MmPrefetcher {
         if let Some(clients) = self.clients.lock().get(policy) {
             return Some(Arc::clone(clients));
         }
+        let max_image_bytes = policy
+            .max_file_bytes
+            .map_or(self.cfg.max_image_bytes, |engine| {
+                engine.min(self.cfg.max_image_bytes)
+            });
         let built = MediaPolicy::new(&policy.allowed_domains, policy.allow_private).and_then(
             |media_policy| {
                 let media_policy = Arc::new(media_policy);
                 Ok(PolicyClients {
                     pooled: build_client(&self.cfg, true, &media_policy, &self.metrics)?,
                     fresh: build_client(&self.cfg, false, &media_policy, &self.metrics)?,
+                    cache_scope: format!("{}|{max_image_bytes}", media_policy.fingerprint()),
+                    max_image_bytes,
                     policy: media_policy,
                 })
             },
@@ -227,7 +236,7 @@ impl MmPrefetcher {
         clients: &PolicyClients,
         urls: &[&str],
     ) -> Result<Option<PrefetchedMedia>, ApiError> {
-        let (wanted, by_raw) = self.plan(&clients.policy, urls)?;
+        let (wanted, by_raw) = self.plan(clients, urls)?;
         let mut resolved: Vec<Option<Arc<str>>> = vec![None; wanted.len()];
         let mut total_bytes: u64 = 0;
         let mut to_fetch: Vec<usize> = Vec::new();
@@ -300,7 +309,7 @@ impl MmPrefetcher {
     #[allow(clippy::type_complexity)]
     fn plan<'r>(
         &self,
-        policy: &MediaPolicy,
+        clients: &PolicyClients,
         urls: &[&'r str],
     ) -> Result<(Vec<Wanted<'r>>, HashMap<&'r str, usize>), ApiError> {
         let mut wanted: Vec<Wanted<'r>> = Vec::new();
@@ -312,11 +321,11 @@ impl MmPrefetcher {
                 None => {
                     let Some(url) = reqwest::Url::parse(raw)
                         .ok()
-                        .filter(|url| policy.permitted_host(url).is_some())
+                        .filter(|url| clients.policy.permitted_host(url).is_some())
                     else {
                         return Err(self.blocked(raw));
                     };
-                    let key = format!("{}\n{}", policy.fingerprint(), cache_key(&url));
+                    let key = format!("{}\n{}", clients.cache_scope, cache_key(&url));
                     let i = *by_key.entry(key.clone()).or_insert_with(|| {
                         wanted.push(Wanted {
                             key,
@@ -380,7 +389,7 @@ impl MmPrefetcher {
             };
             let outcome = {
                 let started = Instant::now();
-                let outcome = self.fetch_once(&clients.policy, client, url).await;
+                let outcome = self.fetch_once(clients, client, url).await;
                 let result = match &outcome {
                     Ok(_) => MmPrefetchAttemptResult::Ok,
                     Err(Failure::Retryable(_)) => MmPrefetchAttemptResult::Retryable,
@@ -419,35 +428,55 @@ impl MmPrefetcher {
 
     async fn fetch_once(
         &self,
-        policy: &MediaPolicy,
+        clients: &PolicyClients,
         client: &reqwest::Client,
         url: &reqwest::Url,
     ) -> Result<Downloaded, Failure> {
+        let ttl = Duration::from_secs(self.cfg.cache_ttl_secs);
         let mut url = url.clone();
+        let mut deadline = None;
+        let mut chain_cache_for = Some(ttl);
         for _ in 0..=MAX_REDIRECTS {
-            let host = policy.permitted_host(&url).ok_or(Failure::Blocked)?;
+            let host = clients
+                .policy
+                .permitted_host(&url)
+                .ok_or(Failure::Blocked)?;
             let _host_slot = self.host_slots.acquire(&host).await;
             let _slot = Arc::clone(&self.download_slots)
                 .acquire_owned()
                 .await
                 .expect("the download semaphore is never closed");
+            let deadline = *deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(self.cfg.timeout_secs));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Failure::Retryable(Cause::shown("timed out")));
+            }
             let resp = client
                 .get(url.clone())
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .timeout(remaining)
                 .send()
                 .await
                 .map_err(classify)?;
             match redirect_target(&resp, &url) {
-                Some(Ok(next)) => url = next,
+                Some(Ok(next)) => {
+                    let hop = cache_lifetime(resp.headers(), ttl);
+                    chain_cache_for = shorter(chain_cache_for, hop);
+                    url = next;
+                }
                 Some(Err(cause)) => return Err(Failure::Fatal(cause)),
-                None => return self.read_body(resp).await,
+                None => {
+                    let mut downloaded = self.read_body(resp, clients.max_image_bytes).await?;
+                    downloaded.cache_for = shorter(downloaded.cache_for, chain_cache_for);
+                    return Ok(downloaded);
+                }
             }
         }
         Err(Failure::Fatal(Cause::shown("too many redirects")))
     }
 
-    async fn read_body(&self, resp: reqwest::Response) -> Result<Downloaded, Failure> {
-        let max = self.cfg.max_image_bytes;
+    async fn read_body(&self, resp: reqwest::Response, max: u64) -> Result<Downloaded, Failure> {
         let status = resp.status();
         if !status.is_success() {
             let cause = Cause::shown(format!("HTTP {status}"));
@@ -494,6 +523,10 @@ impl MmPrefetcher {
             cache_for,
         })
     }
+}
+
+fn shorter(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    Some(a?.min(b?))
 }
 
 fn redirect_target(

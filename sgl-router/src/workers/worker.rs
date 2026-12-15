@@ -56,12 +56,14 @@ pub struct EngineProfile {
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<MediaUrlPolicy>,
+    pub server_info_missing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct MediaUrlPolicy {
     pub allowed_domains: Vec<String>,
     pub allow_private: bool,
+    pub max_file_bytes: Option<u64>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -74,6 +76,7 @@ impl From<WireProtocol> for EngineProfile {
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            server_info_missing: false,
         }
     }
 }
@@ -277,6 +280,7 @@ pub struct Worker {
     supports_inline_system: bool,
     prefill_answers_alone: bool,
     media_url_policy: Option<MediaUrlPolicy>,
+    server_info_missing: bool,
 }
 
 impl Worker {
@@ -300,6 +304,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             media_url_policy,
+            server_info_missing,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -333,6 +338,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             media_url_policy,
+            server_info_missing,
         }
     }
 
@@ -354,6 +360,10 @@ impl Worker {
 
     pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
         self.media_url_policy.as_ref()
+    }
+
+    pub(crate) fn server_info_missing(&self) -> bool {
+        self.server_info_missing
     }
 
     /// Whether this prefill engine answers a request for at most one token by
