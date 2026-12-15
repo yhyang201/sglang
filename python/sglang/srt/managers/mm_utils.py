@@ -12,7 +12,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -43,8 +43,18 @@ from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.host_copy import (
+    MIN_STAGED_H2D_BYTES,
+    track_shm_mapping,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
+    get_lora,
+    get_memory,
+    get_mm,
+    get_parallel,
+    get_schedule,
     get_server_args,
     get_serving,
 )
@@ -54,6 +64,10 @@ from sglang.srt.utils import (
     print_warning_once,
 )
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 logger = logging.getLogger(__name__)
 
@@ -112,14 +126,31 @@ def try_add_to_buffer(tensor: torch.Tensor) -> Optional[torch.Tensor]:
         return tensor
 
 
+def join_padded_mm_turn(
+    prefix: array, padded_turn: array, mm_inputs: MultimodalInputs
+) -> array:
+    """Append a padded turn to a saved prefix; encoder slots stay at position 0."""
+    encoder_len = mm_inputs.num_image_tokens
+    if encoder_len:
+        return padded_turn[:encoder_len] + prefix + padded_turn[encoder_len:]
+    return prefix + padded_turn
+
+
 def duplicate_pad_mm_input_ids(
     input_ids: array,
     mm_inputs: MultimodalInputs,
     pad_input_ids_func: Callable[[array, MultimodalInputs], array],
+    *,
+    prefix_len: int = 0,
 ) -> array:
     """Validate and duplicate model-padded tokens for scheduler ownership."""
-    padded_ids = pad_input_ids_func(input_ids, mm_inputs)
+    # A session's saved prefix already contains the *previous* images' keys.
+    # Both the new media list and its offsets describe only the appended turn.
+    turn_ids = input_ids[prefix_len:] if prefix_len else input_ids
+    padded_ids = pad_input_ids_func(turn_ids, mm_inputs)
     assert_int64_array(padded_ids, "pad_input_ids result")
+    if prefix_len:
+        return join_padded_mm_turn(input_ids[:prefix_len], padded_ids, mm_inputs)
     # Preserve scheduler ownership: no-op models return the unpadded input,
     # and other models can retain the result in multimodal metadata.
     return padded_ids[:]
@@ -156,8 +187,19 @@ def pad_mm_token_pairs(
     last_idx = 0
     data_idx = -1
 
-    start_indices = [i for i, x in enumerate(input_ids) if x in start_token_ids]
-    end_indices = [i for i, x in enumerate(input_ids) if x in end_tokens_ids]
+    # Start and end markers are distinct ids; a token matching both is treated as a start.
+    ids_view = np.frombuffer(input_ids, dtype=np.int64)
+    start_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in start_token_ids:
+        if t is not None:
+            start_mask |= ids_view == t
+    end_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in end_tokens_ids:
+        if t is not None:
+            end_mask |= ids_view == t
+    end_mask &= ~start_mask
+    start_indices = np.flatnonzero(start_mask).tolist()
+    end_indices = np.flatnonzero(end_mask).tolist()
 
     if len(start_indices) != len(end_indices):
         return input_ids
@@ -646,30 +688,149 @@ def _is_releasable_feature(feature) -> bool:
     )
 
 
-def should_release_mm_features(server_args) -> bool:
-    """Requires radix caching (retract re-prefill reads the retained prompt
-    KV) and pp_size==1 (only the first PP stage releases)."""
-    if not envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get():
+def _can_reuse_mm_checkpoint(req: "Req", tree_cache: "BasePrefixCache") -> bool:
+    # Variable-length decodes can be overcommitted by the early-EOS
+    # discount. Above an equal share of KV, keep new images recomputable
+    # so a retraction can reclaim their prompt. Fixed lengths skip the discount.
+    if not req.mm_required_prefix_len and not req.sampling_params.ignore_eos:
+        rows = tree_cache.req_to_token_pool
+        active = rows.size + rows.pre_alloc_size - rows.available_size()
+        length = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
+        if active * length > tree_cache.token_to_kv_pool_allocator.size_full:
+            return False
+    # These modes replay earlier tokens or evict auxiliary state even while
+    # the full-attention prefix is still locked.
+    if (
+        envs.SGLANG_RADIX_FORCE_MISS.get()
+        or get_exec().features.enable_encoder_swa_bounded_replay
+        or tree_cache.window_reprefill_tail_tokens(req)
+        # A later chunk moves the lock past the logprob lookup limit.
+        # Auxiliary state at the earlier checkpoint can then be evicted.
+        or (
+            req.return_logprob
+            and req.logprob_start_len >= 0
+            and (tree_cache.supports_swa() or tree_cache.supports_mamba())
+        )
+        or (tree_cache.supports_swa() and envs.SGLANG_OPT_RELEASE_PREFILL_SWA.get())
+        or (
+            tree_cache.supports_mamba() and envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+        )
+    ):
         return False
-    if getattr(server_args, "pp_size", 1) != 1:
-        return False
-    return not getattr(server_args, "disable_radix_cache", False)
+    # A shorter lookup (e.g. for input logprobs) can also lose a partial
+    # page, a bigram boundary or a Mamba snapshot.
+    return req._compute_max_prefix_len(req.seqlen) >= req.extend_end
 
 
-def release_inserted_mm_features(
-    mm_inputs: MultimodalInputs, inserted_len: int
-) -> None:
-    """Release image features whose spans lie inside the request's inserted
-    prefix. A retracted request re-prefills only from what the tree holds,
-    which on hybrid models can stop short of the prefilled length."""
-    for item in mm_inputs.mm_items:
+def release_inserted_mm_features(req: "Req", tree_cache: "BasePrefixCache") -> None:
+    """Drop images only when re-prefill can reuse their full checkpoint."""
+    inserted_len = min(req.kv.cache_inserted_len, req.kv.cache_protected_len)
+    if inserted_len <= req.mm_required_prefix_len or req.lock is None:
+        return
+
+    # A later turn can borrow the same image but use a different cache key.
+    if req.session is not None or req.session_id is not None:
+        return
+    if (
+        # Legacy LLaVA can re-read every image on a later chunk.
+        req.multimodal_inputs.image_offsets is not None
+        or not req.multimodal_inputs.has_causal_image_positions
+        or req.input_embeds is not None
+        or req.positional_embed_overrides is not None
+        or req.bidir_prefix_len >= 0
+        or req.is_dllm()
+        or get_memory().disable_radix_cache
+        or get_parallel().pp_size != 1
+        or get_disagg().disaggregation_mode == "decode"
+        # Optimistic prefill may yield its KV and restart without a lock.
+        or req.pending_bootstrap
+        # Pinning a low-priority victim can block its preemptor.
+        or get_schedule().enable_priority_scheduling
+        # A blocked queue head can evict the async adapter a hold owner needs.
+        or get_lora().enable_lora_overlap_loading
+        # Deferred IPC/VMM reconstruction can leave a proxy on some TP ranks.
+        or get_mm().mm_feature_transport != "cpu"
+    ):
+        return
+
+    items = req.multimodal_inputs.mm_items
+    if not items:
+        return
+    # For a single item, skip the limits below until the image is covered.
+    # Otherwise reject unsafe requests before walking a large image list.
+    single = len(items) == 1
+    if not single and not _can_reuse_mm_checkpoint(req, tree_cache):
+        return
+
+    images = []
+    grouped = False
+    for item in items:
+        if not item.is_image():
+            continue
+        if not item.offsets:
+            return
+        if len(item.offsets) != 1:
+            grouped = True
+        images.append(item)
+    # mm_schedule encodes all images together if any image spans several
+    # runs. A cache miss on a later run will need the earlier images too.
+    group_end = None
+    if grouped:
+        group_end = max(end for item in images for _, end in item.offsets) + 1
+        if group_end > inserted_len:
+            return
+
+    for item in images:
+        end = group_end if group_end is not None else item.offsets[0][1] + 1
         if (
-            item.is_image()
+            end <= inserted_len
+            and item.precomputed_embeddings is None
             and _is_releasable_feature(item.feature)
-            and item.offsets
-            and all(end < inserted_len for _, end in item.offsets)
         ):
-            item.release_feature(consumed=True)
+            if single and not _can_reuse_mm_checkpoint(req, tree_cache):
+                return
+            item.feature = None
+            req.mm_required_prefix_len = max(req.mm_required_prefix_len, end)
+
+
+def _collect_embedding_pool_leases(
+    mm_inputs_list: List[MultimodalInputs],
+) -> List[Tuple[torch.device, Any]]:
+    """Collect active EmbeddingPool leases for device-resident precomputed embeddings."""
+    leases: List[Tuple[torch.device, Any]] = []
+    for mm_input_obj in mm_inputs_list:
+        for mm_item in mm_input_obj.mm_items:
+            precomputed = mm_item.precomputed_embeddings
+            if (
+                isinstance(precomputed, torch.Tensor)
+                and precomputed.device.type != "cpu"
+                and mm_item.keep_device_embedding
+            ):
+                lease = mm_item.get_embedding_pool_lease()
+                if lease is not None:
+                    leases.append((precomputed.device, lease))
+    return leases
+
+
+def _record_embedding_pool_leases(leases: List[Tuple[torch.device, Any]]) -> None:
+    """Fence EmbeddingPool slot recycling behind each consuming device stream."""
+    synced_devices = set()
+    first_err: Optional[Exception] = None
+    for device, lease in leases:
+        device_mod = torch.get_device_module(device)
+        stream = device_mod.current_stream(device)
+        try:
+            lease.record_use(stream)
+        except Exception as err:
+            if first_err is None:
+                first_err = err
+            # If event creation/recording fails after reads were queued, synchronize
+            # the consuming stream so the segment cannot be reused while reads run.
+            if device not in synced_devices:
+                stream.synchronize()
+                synced_devices.add(device)
+    if first_err is not None:
+        raise first_err
 
 
 def prepare_mm_inputs(
@@ -733,33 +894,39 @@ def prepare_mm_inputs(
             # Makes VLM profiles directly attributable: this range includes
             # encoder/ViT execution and multimodal feature placement, while
             # the language model range below excludes both.
-            with torch.profiler.record_function("sglang.vlm.mm_embedding"):
-                if server_args and get_disagg().enable_adaptive_dispatch_to_encoder:
-                    # Split by precomputed vs non-precomputed so get_embedding_and_mask only sees uniform batches
-                    input_embeds, other_info = _embed_mm_inputs_with_split(
-                        mm_inputs_list=mm_inputs_list,
-                        extend_prefix_lens=extend_prefix_lens,
-                        extend_seq_lens=extend_seq_lens,
-                        input_ids=input_ids,
-                        forward_batch=forward_batch,
-                        input_embedding=embed_tokens,
-                        multimodal_model=multimodal_model,
-                        data_embedding_func_mapping=data_embedding_funcs,
-                        placeholder_tokens=placeholder_tokens,
-                        use_deepstack=use_deepstack,
-                    )
-                else:
-                    input_embeds, other_info = embed_mm_inputs(
-                        mm_inputs_list=mm_inputs_list,
-                        extend_prefix_lens=extend_prefix_lens,
-                        extend_seq_lens=extend_seq_lens,
-                        input_ids=input_ids,
-                        input_embedding=embed_tokens,
-                        multimodal_model=multimodal_model,
-                        data_embedding_func_mapping=data_embedding_funcs,
-                        placeholder_tokens=placeholder_tokens,
-                        use_deepstack=use_deepstack,
-                    )
+            pool_leases = _collect_embedding_pool_leases(mm_inputs_list)
+            try:
+                with torch.profiler.record_function("sglang.vlm.mm_embedding"):
+                    if server_args and get_disagg().enable_adaptive_dispatch_to_encoder:
+                        # Split by precomputed vs non-precomputed so get_embedding_and_mask only sees uniform batches
+                        input_embeds, other_info = _embed_mm_inputs_with_split(
+                            mm_inputs_list=mm_inputs_list,
+                            extend_prefix_lens=extend_prefix_lens,
+                            extend_seq_lens=extend_seq_lens,
+                            input_ids=input_ids,
+                            forward_batch=forward_batch,
+                            input_embedding=embed_tokens,
+                            multimodal_model=multimodal_model,
+                            data_embedding_func_mapping=data_embedding_funcs,
+                            placeholder_tokens=placeholder_tokens,
+                            use_deepstack=use_deepstack,
+                        )
+                    else:
+                        input_embeds, other_info = embed_mm_inputs(
+                            mm_inputs_list=mm_inputs_list,
+                            extend_prefix_lens=extend_prefix_lens,
+                            extend_seq_lens=extend_seq_lens,
+                            input_ids=input_ids,
+                            input_embedding=embed_tokens,
+                            multimodal_model=multimodal_model,
+                            data_embedding_func_mapping=data_embedding_funcs,
+                            placeholder_tokens=placeholder_tokens,
+                            use_deepstack=use_deepstack,
+                        )
+            finally:
+                # Fence even on partial-batch errors where earlier async reads were queued.
+                if pool_leases:
+                    _record_embedding_pool_leases(pool_leases)
 
             # add for qwen3_vl deepstack
             if use_deepstack:
@@ -1447,16 +1614,18 @@ class ShmPointerMMData:
             if self._materialization_error is not None:
                 raise RuntimeError(self._materialization_error)
             if sys.platform == "linux":
-                owned = mmap.mmap(
-                    self._shm_handle._fd,
-                    self.tensor.numel() * self.tensor.element_size(),
-                    access=mmap.ACCESS_COPY,
-                )
+                nbytes = self.tensor.numel() * self.tensor.element_size()
+                owned = mmap.mmap(self._shm_handle._fd, nbytes, access=mmap.ACCESS_COPY)
                 try:
-                    return torch.frombuffer(owned, dtype=self.dtype).reshape(self.shape)
+                    tensor = torch.frombuffer(owned, dtype=self.dtype).reshape(
+                        self.shape
+                    )
                 except BaseException:
                     owned.close()
                     raise
+                if nbytes >= MIN_STAGED_H2D_BYTES:
+                    track_shm_mapping(tensor=tensor, mapping=owned)
+                return tensor
             return self.tensor.clone()
         finally:
             self.close_and_unlink()
@@ -1549,7 +1718,7 @@ def _compact_inline_tensors(value, memo=None):
     """
     if memo is None:
         memo = {}
-    if isinstance(value, torch.Tensor):
+    if type(value) is torch.Tensor:
         if (
             value.is_cpu
             and value.layout == torch.strided

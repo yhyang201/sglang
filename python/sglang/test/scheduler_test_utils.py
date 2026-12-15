@@ -10,6 +10,10 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
+    InflightSteps,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -37,8 +41,8 @@ class FakeReq(SimpleNamespace):
     exit_via = None
     send_via = None
     kv_sent_on_transfer_info = False
-
-    # Req's media prefix hold, which aborts drop.
+    finished_len = None
+    mm_required_prefix_len = 0
     mm_prefix_hold = None
     release_mm_prefix_hold = Req.release_mm_prefix_hold
 
@@ -95,6 +99,14 @@ def decode_queue(kind: ListKind, decode_reqs: Iterable = ()) -> IndexedReqList:
     queue = IndexedReqList(kind, req_of=lambda x: x.req)
     move(decode_reqs, queue)
     return queue
+
+
+def make_inflight_steps(*pairs) -> InflightSteps:
+    """In-flight steps holding the given (batch, result) pairs, oldest first."""
+    steps = InflightSteps()
+    for batch, result in pairs:
+        steps.push(InflightStep(batch, result))
+    return steps
 
 
 def empty_request_lists(scheduler: Scheduler) -> None:

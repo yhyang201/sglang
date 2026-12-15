@@ -98,6 +98,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Consecutive refused host load-backs, with no device state to fall back on,
+# before a queued request matches from root and recomputes its prefix.
+LOAD_BACK_REFUSAL_LIMIT = 3
+
 
 @dataclasses.dataclass(slots=True, kw_only=True)
 class ReqLogprob:
@@ -314,6 +318,10 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    # Only requests that dropped image features need these on the instance.
+    # Their next prefill must reuse this many tokens of the held checkpoint.
+    mm_required_prefix_len: int = 0
+    mm_prefix_hold: Optional[TreeLock] = None
 
     def __init__(
         self,
@@ -393,6 +401,12 @@ class Req(ReqDllmMixin):
         self.dllm_initialized: bool = False
 
         self.session = session
+        # SessionParams.share_history, unless the turn left its session's key
+        # namespace (settled at match).
+        self.shares_history = False
+        # A sessionless request (a fork) whose ids start with a streaming
+        # session's context it did not send.
+        self.inherits_session_context = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
@@ -536,6 +550,8 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # See LOAD_BACK_REFUSAL_LIMIT; a load or a retraction starts it over.
+        self.load_back_refusals = 0
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
@@ -572,9 +588,6 @@ class Req(ReqDllmMixin):
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
         self.lock: Optional[TreeLock] = None
-        # Keeps a retracted request's cached prompt out of eviction once its
-        # media was released, since that prompt can no longer be re-encoded.
-        self.mm_prefix_hold: Optional[TreeLock] = None
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
         self.storage_prefetch_last_match_len: Optional[int] = None
@@ -952,6 +965,8 @@ class Req(ReqDllmMixin):
             self.mm_video_tokens += video_tokens
         if self.session is not None:
             self._extend_session_image_inputs(image_inputs)
+        elif self.inherits_session_context:
+            self._append_mm_after_context(image_inputs)
         elif self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
         else:
@@ -979,6 +994,7 @@ class Req(ReqDllmMixin):
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
+            or self.inherits_session_context
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
@@ -1021,6 +1037,11 @@ class Req(ReqDllmMixin):
         self._session_mm_items.extend(image_inputs.mm_items)
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
+        self._append_mm_after_context(image_inputs)
+
+    def _append_mm_after_context(self, image_inputs):
+        """Append media after context this request did not send (a session's
+        history, or a fork's cut), continuing its positions."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
@@ -1035,19 +1056,10 @@ class Req(ReqDllmMixin):
             )
             if prefix is None:
                 prefix = positions.new_empty((3, 0))
-            prefix = prefix[:, :prefix_len]
-            next_position = prefix.max() + 1 if prefix.numel() else 0
-            text_len = prefix_len - prefix.shape[1]
-            text_positions = (
-                torch.arange(
-                    text_len, dtype=positions.dtype, device=positions.device
-                ).expand(3, -1)
-                + next_position
-            )
             # Fill the reply/text gap, then shift the new turn's media coordinates.
-            positions = torch.cat(
-                [prefix, text_positions, positions + next_position + text_len], dim=1
-            )
+            prefix = MultimodalInputs.fit_mrope_positions(prefix, prefix_len)
+            next_position = prefix.max() + 1 if prefix.numel() else 0
+            positions = torch.cat([prefix, positions + next_position], dim=1)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1177,8 +1189,12 @@ class Req(ReqDllmMixin):
         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
 
         # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values.
-        if self.positional_embed_overrides is not None:
+        # with different override vectors must not share cached KV values. A
+        # request whose host load-back keeps being refused recomputes instead.
+        if (
+            self.positional_embed_overrides is not None
+            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
+        ):
             token_ids_to_match = array("q")
             key_limit = None
 
@@ -1212,10 +1228,11 @@ class Req(ReqDllmMixin):
                 extend_mrope_positions_for_retracted_request,
             )
 
+            # Repeated admission attempts may already cover these outputs.
+            positions = self.multimodal_inputs.mrope_positions
+            missing = min(len(self.output_ids), input_len - positions.shape[1])
             self.multimodal_inputs.mrope_positions = (
-                extend_mrope_positions_for_retracted_request(
-                    self.multimodal_inputs.mrope_positions, len(self.output_ids)
-                )
+                extend_mrope_positions_for_retracted_request(positions, missing)
             )
 
     def pp_linker_owed_verdict_end(self) -> int:
@@ -1542,6 +1559,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        self.load_back_refusals = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
