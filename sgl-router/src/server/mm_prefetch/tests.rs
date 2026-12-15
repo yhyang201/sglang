@@ -1380,3 +1380,31 @@ fn only_a_policy_every_worker_reports_is_used() {
         Some(listed)
     );
 }
+
+#[tokio::test]
+async fn a_redirect_waiting_for_a_host_permit_respects_the_attempt_deadline() {
+    let (p, _) = prefetcher(MmPrefetchConfig {
+        timeout_secs: 1,
+        total_timeout_secs: 3,
+        retries: 0,
+        global_concurrency: 4,
+        ..cfg()
+    });
+    let target = image_host(|_| Reply::Ok("image/png", png(1))).await;
+    let location = format!("{}/v1", target.base);
+    let redirector = image_host(move |_| Reply::Redirect(location.clone())).await;
+    let url = redirector.base.replace("127.0.0.1", "localhost");
+    let _busy = p.host_slots.acquire("127.0.0.1").await;
+    let started = Instant::now();
+    let err = p
+        .prefetch(&image_request(&[&url]), "tiny")
+        .await
+        .unwrap_err();
+    assert_eq!(redirector.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(target.hits.load(Ordering::SeqCst), 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "single attempt took {:?}: {err}",
+        started.elapsed()
+    );
+}

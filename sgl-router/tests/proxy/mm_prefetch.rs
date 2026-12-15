@@ -743,3 +743,59 @@ async fn an_initial_server_info_outage_does_not_disable_prefetch_after_recovery(
         recovered_hits.load(Ordering::SeqCst)
     );
 }
+
+#[tokio::test]
+async fn a_short_redirect_ttl_can_expire_during_the_image_download() {
+    use axum::routing::get;
+    let visits = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&visits);
+    let routes = axum::Router::new()
+        .route(
+            "/latest",
+            get(move || {
+                let revision = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    (
+                        StatusCode::FOUND,
+                        [
+                            ("location", format!("/version/{revision}")),
+                            ("cache-control", "public, max-age=1".to_owned()),
+                        ],
+                    )
+                }
+            }),
+        )
+        .route(
+            "/version/{revision}",
+            get(
+                |axum::extract::Path(tag): axum::extract::Path<u8>| async move {
+                    if tag == 0 {
+                        tokio::time::sleep(Duration::from_millis(1250)).await;
+                    }
+                    (
+                        [
+                            ("content-type", "image/png"),
+                            ("cache-control", "public, max-age=3600"),
+                        ],
+                        png(tag),
+                    )
+                },
+            ),
+        );
+    let base = serve_media_routes(routes).await;
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(enabled(), &[open()], plain(&worker));
+    let app = build_router(ctx);
+    let body = client_body(&format!("{base}/latest"));
+    for tag in [0, 1] {
+        assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+        let sent: Value = serde_json::from_slice(&last_body(&worker).unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            with_data_url(&body, png_data_url(&png(tag))),
+            "/latest was requested {} time(s)",
+            visits.load(Ordering::SeqCst)
+        );
+    }
+    assert_eq!(visits.load(Ordering::SeqCst), 2);
+}
