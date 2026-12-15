@@ -912,6 +912,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fetch_reads_the_media_url_policy() {
+        use crate::workers::MediaUrlPolicy;
+        let policy = |domains: &[&str], allow_private| {
+            Some(MediaUrlPolicy {
+                allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
+                allow_private,
+            })
+        };
+        for (body, want) in [
+            (
+                json!({"allowed_media_domains": ["a.example"], "allow_private_media_hosts": false}),
+                policy(&["a.example"], false),
+            ),
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": true}),
+                policy(&[], true),
+            ),
+            (
+                json!({"allowed_media_domains": null, "allow_private_media_hosts": false}),
+                policy(&[], false),
+            ),
+            (json!({"allowed_media_domains": ["a.example"]}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.media_url_policy, want, "{body}");
+        }
+    }
+
     /// An engine that predates the field keeps every request on prefill and decode.
     #[tokio::test]
     async fn fetch_reads_prefill_answers_alone() {

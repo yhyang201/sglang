@@ -18,7 +18,7 @@ use sgl_router::server::app::build_router;
 use sgl_router::server::app_context::AppContext;
 use sgl_router::server::mm_prefetch::MmPrefetcher;
 use sgl_router::tokenizer::TokenizerRegistry;
-use sgl_router::workers::WorkerRegistry;
+use sgl_router::workers::{EngineProfile, MediaUrlPolicy, WireProtocol, WorkerRegistry};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,16 +69,23 @@ fn config(mm_prefetch: MmPrefetchConfig) -> Config {
 fn enabled() -> MmPrefetchConfig {
     MmPrefetchConfig {
         timeout_secs: 5,
-        allow_private_media_hosts: true,
         ..Default::default()
     }
 }
 
-fn public_only() -> MmPrefetchConfig {
-    MmPrefetchConfig {
-        allow_private_media_hosts: false,
-        ..enabled()
-    }
+fn policy(domains: &[&str], allow_private: bool) -> Option<MediaUrlPolicy> {
+    Some(MediaUrlPolicy {
+        allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
+        allow_private,
+    })
+}
+
+fn open() -> Option<MediaUrlPolicy> {
+    policy(&[], true)
+}
+
+fn public_only() -> Option<MediaUrlPolicy> {
+    policy(&[], false)
 }
 
 fn disabled() -> MmPrefetchConfig {
@@ -88,12 +95,20 @@ fn disabled() -> MmPrefetchConfig {
     }
 }
 
-fn build_ctx(mm_prefetch: MmPrefetchConfig, specs: Vec<WorkerSpec>) -> Arc<AppContext> {
+fn build_ctx(
+    mm_prefetch: MmPrefetchConfig,
+    policies: &[Option<MediaUrlPolicy>],
+    specs: Vec<WorkerSpec>,
+) -> Arc<AppContext> {
     let cfg = config(mm_prefetch);
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
     let registry = Arc::new(WorkerRegistry::default());
-    for spec in specs {
-        registry.add(spec).unwrap();
+    for (i, spec) in specs.into_iter().enumerate() {
+        let profile = EngineProfile {
+            media_url_policy: policies[i.min(policies.len() - 1)].clone(),
+            ..WireProtocol::default().into()
+        };
+        registry.add_with_cb(spec, None, profile).unwrap();
     }
     let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
     let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
@@ -211,7 +226,7 @@ fn with_data_url(body: &[u8], data_url: String) -> Value {
 async fn disabled_forwards_the_body_byte_identical() {
     let host = image_host(png(1)).await;
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(disabled(), plain(&worker));
+    let ctx = build_ctx(disabled(), &[open()], plain(&worker));
     assert!(ctx.mm_prefetch.is_none());
     let app = build_router(ctx);
     let body = client_body(&format!("{}/blobs/a?sig=1", host.base));
@@ -223,7 +238,7 @@ async fn disabled_forwards_the_body_byte_identical() {
 #[tokio::test]
 async fn enabled_without_http_images_is_byte_identical() {
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(MmPrefetchConfig::default(), plain(&worker));
+    let ctx = build_ctx(MmPrefetchConfig::default(), &[open()], plain(&worker));
     assert!(ctx.mm_prefetch.is_some());
     let app = build_router(ctx);
     let body = client_body("data:image/png;base64,iVBORw0KGgo=");
@@ -235,7 +250,7 @@ async fn enabled_without_http_images_is_byte_identical() {
 async fn http_image_is_forwarded_as_a_data_url_and_cached_by_whole_url() {
     let host = image_host(png(9)).await;
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(enabled(), plain(&worker));
+    let ctx = build_ctx(enabled(), &[open()], plain(&worker));
     let app = build_router(Arc::clone(&ctx));
 
     for sig in ["s1", "s1", "s2"] {
@@ -264,6 +279,7 @@ async fn failed_prefetch_is_400_and_never_dispatches() {
             retries: 1,
             ..enabled()
         },
+        &[open()],
         plain(&worker),
     );
     let app = build_router(Arc::clone(&ctx));
@@ -285,7 +301,7 @@ async fn failed_prefetch_is_400_and_never_dispatches() {
 #[tokio::test]
 async fn private_target_is_400_and_never_dispatches() {
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(public_only(), plain(&worker));
+    let ctx = build_ctx(enabled(), &[public_only()], plain(&worker));
     let app = build_router(Arc::clone(&ctx));
     let body = client_body("http://127.0.0.1:30000/start_profile?x=1");
     let (status, err) = post_chat(&app, &body).await;
@@ -303,13 +319,7 @@ async fn private_target_is_400_and_never_dispatches() {
 async fn a_listed_media_domain_may_be_private() {
     let host = image_host(png(3)).await;
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(
-        MmPrefetchConfig {
-            allowed_media_domains: vec!["127.0.0.1".into()],
-            ..public_only()
-        },
-        plain(&worker),
-    );
+    let ctx = build_ctx(enabled(), &[policy(&["127.0.0.1"], false)], plain(&worker));
     let app = build_router(ctx);
     let body = client_body(&format!("{}/a.png", host.base));
     assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
@@ -322,10 +332,8 @@ async fn an_unlisted_host_is_400_when_media_domains_are_set() {
     let host = image_host(png(4)).await;
     let worker = MockWorker::start(vec![]).await;
     let ctx = build_ctx(
-        MmPrefetchConfig {
-            allowed_media_domains: vec!["images.example.com".into()],
-            ..enabled()
-        },
+        enabled(),
+        &[policy(&["images.example.com"], true)],
         plain(&worker),
     );
     let app = build_router(Arc::clone(&ctx));
@@ -340,7 +348,7 @@ async fn an_unlisted_host_is_400_when_media_domains_are_set() {
 #[tokio::test]
 async fn escaped_private_target_is_still_400() {
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(public_only(), plain(&worker));
+    let ctx = build_ctx(enabled(), &[public_only()], plain(&worker));
     let app = build_router(Arc::clone(&ctx));
     let body = br#"{"model":"tiny","messages":[{"role":"user","content":[
         {"type":"image\u005furl","image\u005furl":{"url":"http\u003a//127.0.0.1:30000/start_profile"}}]}]}"#;
@@ -354,7 +362,7 @@ async fn escaped_private_target_is_still_400() {
 #[tokio::test]
 async fn filter_and_parser_bypasses_are_400() {
     let worker = MockWorker::start(vec![]).await;
-    let ctx = build_ctx(public_only(), plain(&worker));
+    let ctx = build_ctx(enabled(), &[public_only()], plain(&worker));
     let app = build_router(Arc::clone(&ctx));
     for (body, code) in [
         (
@@ -384,6 +392,7 @@ async fn pd_legs_receive_one_identical_rewritten_body() {
     let decode = MockWorker::start(vec![]).await;
     let ctx = build_ctx(
         enabled(),
+        &[open()],
         vec![
             WorkerSpec {
                 id: WorkerId("p1".into()),
@@ -415,4 +424,41 @@ async fn pd_legs_receive_one_identical_rewritten_body() {
     );
     assert!(sent.get("bootstrap_room").is_some());
     assert_eq!(host.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn engines_without_a_reported_policy_get_the_url() {
+    let host = image_host(png(6)).await;
+    let worker = MockWorker::start(vec![]).await;
+    let ctx = build_ctx(enabled(), &[None], plain(&worker));
+    let app = build_router(ctx);
+    let body = client_body(&format!("{}/a.png", host.base));
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    assert_eq!(last_body(&worker), Some(Bytes::from(body)));
+    assert_eq!(host.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn engines_that_disagree_get_the_url() {
+    let host = image_host(png(7)).await;
+    let first = MockWorker::start(vec![]).await;
+    let second = MockWorker::start(vec![]).await;
+    let spec = |id: &str, worker: &MockWorker| WorkerSpec {
+        id: WorkerId(id.into()),
+        url: worker.url.clone(),
+        mode: WorkerMode::Plain,
+        model_ids: vec![ModelId("tiny".into())],
+        ..Default::default()
+    };
+    let ctx = build_ctx(
+        enabled(),
+        &[open(), public_only()],
+        vec![spec("w1", &first), spec("w2", &second)],
+    );
+    let app = build_router(ctx);
+    let body = client_body(&format!("{}/a.png", host.base));
+    assert_eq!(post_chat(&app, &body).await.0, StatusCode::OK);
+    let sent = last_body(&first).or_else(|| last_body(&second));
+    assert_eq!(sent, Some(Bytes::from(body)));
+    assert_eq!(host.hits.load(Ordering::SeqCst), 0);
 }

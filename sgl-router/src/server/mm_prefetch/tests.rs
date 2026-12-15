@@ -4,6 +4,7 @@
 use super::*;
 use axum::http::StatusCode;
 use serde_json::json;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -14,6 +15,7 @@ enum Reply {
     Truncated,
     Ok(&'static str, Vec<u8>),
     Redirect(String),
+    WithHeaders(&'static str, Vec<u8>),
 }
 
 struct ImageHost {
@@ -58,6 +60,16 @@ content-length: 1000\r\nconnection: close\r\n\r\n\x89PNG"
 connection: close\r\n\r\n"
                     )
                     .into_bytes(),
+                    Reply::WithHeaders(extra, body) => {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\n{extra}content-length: {}\r\n\
+connection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&body);
+                        out
+                    }
                     Reply::Ok(ct, body) => {
                         let mut out = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: {ct}\r\ncontent-length: {}\r\n\
@@ -93,17 +105,56 @@ fn png_data_url(bytes: &[u8]) -> String {
 fn cfg() -> MmPrefetchConfig {
     MmPrefetchConfig {
         timeout_secs: 5,
-        allow_private_media_hosts: true,
         ..MmPrefetchConfig::default()
     }
 }
 
-fn prefetcher(cfg: MmPrefetchConfig) -> (MmPrefetcher, Arc<MetricsRegistry>) {
+fn url_policy(domains: &[&str], allow_private: bool) -> MediaUrlPolicy {
+    MediaUrlPolicy {
+        allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
+        allow_private,
+    }
+}
+
+struct TestPrefetcher {
+    inner: MmPrefetcher,
+    policy: MediaUrlPolicy,
+}
+
+impl std::ops::Deref for TestPrefetcher {
+    type Target = MmPrefetcher;
+
+    fn deref(&self) -> &MmPrefetcher {
+        &self.inner
+    }
+}
+
+impl TestPrefetcher {
+    async fn prefetch(
+        &self,
+        request: &Value,
+        model: &str,
+    ) -> Result<Option<PrefetchedMedia>, ApiError> {
+        self.inner.prefetch(request, model, &self.policy).await
+    }
+}
+
+fn prefetcher_with(
+    cfg: MmPrefetchConfig,
+    policy: MediaUrlPolicy,
+) -> (TestPrefetcher, Arc<MetricsRegistry>) {
     let metrics = MetricsRegistry::new();
-    (
-        MmPrefetcher::new(cfg, Arc::clone(&metrics)).unwrap(),
-        metrics,
-    )
+    let inner = MmPrefetcher::new(cfg, Arc::clone(&metrics)).unwrap();
+    (TestPrefetcher { inner, policy }, metrics)
+}
+
+fn prefetcher(cfg: MmPrefetchConfig) -> (TestPrefetcher, Arc<MetricsRegistry>) {
+    prefetcher_with(cfg, url_policy(&[], true))
+}
+
+fn cached(key: &str, policy: &MediaUrlPolicy) -> String {
+    let policy = MediaPolicy::new(&policy.allowed_domains, policy.allow_private).unwrap();
+    format!("{}\n{key}", policy.fingerprint())
 }
 
 fn image_request(urls: &[&str]) -> Value {
@@ -283,14 +334,8 @@ fn enabled_by_default() {
 #[tokio::test]
 async fn non_public_targets_fail_the_request_and_are_never_dialed() {
     let host = image_host(|_| Reply::Ok("image/png", png(1))).await;
-    let (p, metrics) = prefetcher(MmPrefetchConfig {
-        allow_private_media_hosts: false,
-        ..cfg()
-    });
-    let (listed, listed_metrics) = prefetcher(MmPrefetchConfig {
-        allowed_media_domains: vec!["blob.example.com".into()],
-        ..cfg()
-    });
+    let (p, metrics) = prefetcher_with(cfg(), url_policy(&[], false));
+    let (listed, listed_metrics) = prefetcher_with(cfg(), url_policy(&["blob.example.com"], true));
     let by_name = host.base.replace("127.0.0.1", "localhost");
     for (p, url) in [
         (&p, format!("{}/a.png?sig=s", host.base)),
@@ -308,11 +353,7 @@ async fn non_public_targets_fail_the_request_and_are_never_dialed() {
 #[tokio::test]
 async fn a_listed_private_host_is_downloaded() {
     let host = image_host(|_| Reply::Ok("image/png", png(6))).await;
-    let (p, _) = prefetcher(MmPrefetchConfig {
-        allowed_media_domains: vec!["localhost".into()],
-        allow_private_media_hosts: false,
-        ..cfg()
-    });
+    let (p, _) = prefetcher_with(cfg(), url_policy(&["localhost"], false));
     let url = format!("{}/a.png", host.base.replace("127.0.0.1", "localhost"));
     let mut req = image_request(&[&url]);
     p.prefetch(&req, "tiny")
@@ -326,10 +367,7 @@ async fn a_listed_private_host_is_downloaded() {
 #[tokio::test]
 async fn one_blocked_image_fails_the_request() {
     let host = image_host(|_| Reply::Ok("image/png", png(1))).await;
-    let (p, _) = prefetcher(MmPrefetchConfig {
-        allowed_media_domains: vec!["127.0.0.1".into()],
-        ..cfg()
-    });
+    let (p, _) = prefetcher_with(cfg(), url_policy(&["127.0.0.1"], true));
     let allowed = format!("{}/a.png", host.base);
     let refused = "http://blob.example.com/b.png";
     assert_blocked(
@@ -345,10 +383,7 @@ async fn redirects_off_the_allowlist_are_not_followed() {
     let target = image_host(|_| Reply::Ok("image/png", png(2))).await;
     let location = target.base.replace("127.0.0.1", "localhost");
     let redirector = image_host(move |_| Reply::Redirect(format!("{location}/a.png"))).await;
-    let (p, metrics) = prefetcher(MmPrefetchConfig {
-        allowed_media_domains: vec!["127.0.0.1".into()],
-        ..cfg()
-    });
+    let (p, metrics) = prefetcher_with(cfg(), url_policy(&["127.0.0.1"], true));
     let url = format!("{}/r", redirector.base);
     assert_blocked(p.prefetch(&image_request(&[&url]), "tiny").await, &url);
     assert_eq!(redirector.hits.load(Ordering::SeqCst), 1);
@@ -612,35 +647,40 @@ fn cache_honours_ttl_and_lru() {
     let t0 = Instant::now();
     let ttl = Duration::from_secs(10);
     let mut c = MediaCache::new(1 << 20, ttl);
-    c.insert("k", "data:x".into(), 3, t0);
+    c.insert("k", ("data:x".into(), 3), t0, ttl);
     assert!(c.get("k", t0 + Duration::from_secs(9)).is_some());
     assert!(c.get("k", t0 + ttl).is_none());
     assert!(c.get("k", t0).is_none());
     assert_eq!(c.used, 0);
 
     let mut c = MediaCache::new(22, ttl);
-    c.insert("a", "0123456789".into(), 1, t0);
-    c.insert("b", "0123456789".into(), 1, t0);
+    c.insert("a", ("0123456789".into(), 1), t0, ttl);
+    c.insert("b", ("0123456789".into(), 1), t0, ttl);
     assert!(c.get("a", t0).is_some());
-    c.insert("c", "0123456789".into(), 1, t0);
+    c.insert("c", ("0123456789".into(), 1), t0, ttl);
     assert!(c.get("b", t0).is_none());
     assert!(c.get("a", t0).is_some() && c.get("c", t0).is_some());
     assert_eq!(c.used, 22);
 
     let mut c = MediaCache::new(22, ttl);
-    c.insert("a", "0123456789".into(), 1, t0);
-    c.insert("b", "0123456789".into(), 1, t0 + Duration::from_secs(5));
-    c.insert("c", "0123456789".into(), 1, t0 + ttl);
+    c.insert("a", ("0123456789".into(), 1), t0, ttl);
+    c.insert(
+        "b",
+        ("0123456789".into(), 1),
+        t0 + Duration::from_secs(5),
+        ttl,
+    );
+    c.insert("c", ("0123456789".into(), 1), t0 + ttl, ttl);
     assert!(!c.entries.contains_key("a"));
     assert_eq!(c.stats().evicted_expired, 1);
     assert_eq!(c.stats().evicted_capacity, 0);
     assert_eq!(c.stats().entries, 2);
-    c.insert("d", "0123456789".into(), 1, t0 + ttl);
+    c.insert("d", ("0123456789".into(), 1), t0 + ttl, ttl);
     assert_eq!(c.stats().evicted_capacity, 1);
     assert_eq!(c.stats().bytes, 22);
 
     let mut off = MediaCache::new(0, ttl);
-    off.insert("a", "x".into(), 1, t0);
+    off.insert("a", ("x".into(), 1), t0, ttl);
     assert!(off.get("a", t0).is_none());
 }
 
@@ -1072,12 +1112,13 @@ async fn cache_gauges_track_size_and_hits_share_one_allocation() {
     let a = format!("{}/blobs/a?sig=1", host.base);
     p.prefetch(&image_request(&[&a]), "tiny").await.unwrap();
     let want = png_data_url(&png(5));
+    let key = cached(&a, &p.policy);
     assert_eq!(
         labeled(&metrics, "sgl_router_mm_prefetch_cache_bytes"),
-        (want.len() + a.len()) as u64
+        (want.len() + key.len()) as u64
     );
     assert_eq!(labeled(&metrics, "sgl_router_mm_prefetch_cache_entries"), 1);
-    let (first, _) = p.cache.lock().get(&a, Instant::now()).unwrap();
+    let (first, _) = p.cache.lock().get(&key, Instant::now()).unwrap();
     let media = p
         .prefetch(&image_request(&[&a]), "tiny")
         .await
@@ -1085,4 +1126,254 @@ async fn cache_gauges_track_size_and_hits_share_one_allocation() {
         .unwrap();
     assert!(Arc::ptr_eq(&first, &media.by_url[&a]));
     assert_eq!(host.requests().len(), 1);
+}
+
+#[test]
+fn the_address_table_matches_the_engine() {
+    let engine: Value = serde_json::from_str(include_str!(
+        "../../../../python/sglang/srt/multimodal/media_networks.json"
+    ))
+    .unwrap();
+    for (key, table) in [
+        ("exceptions", MEDIA_NETWORK_EXCEPTIONS),
+        ("excluded", MEDIA_NETWORK_EXCLUDED),
+        ("unicast", MEDIA_NETWORK_UNICAST),
+    ] {
+        assert_eq!(engine[key], json!(table), "{key}");
+    }
+    assert_eq!(engine.as_object().unwrap().len(), 3);
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn zlib(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn compressed_responses_are_decoded_before_inlining() {
+    for (header, body) in [
+        ("content-encoding: gzip\r\n", gzip(&png(8))),
+        ("content-encoding: deflate\r\n", zlib(&png(8))),
+    ] {
+        let host = image_host(move |_| Reply::WithHeaders(header, body.clone())).await;
+        let (p, _) = prefetcher(cfg());
+        let mut req = image_request(&[&format!("{}/a.png", host.base)]);
+        p.prefetch(&req, "tiny")
+            .await
+            .unwrap()
+            .unwrap()
+            .apply(&mut req);
+        assert_eq!(req, image_request(&[&png_data_url(&png(8))]), "{header}");
+    }
+}
+
+#[tokio::test]
+async fn compressed_size_is_checked_after_decoding() {
+    let big = gzip(&[0u8; 4096]);
+    let host =
+        image_host(move |_| Reply::WithHeaders("content-encoding: gzip\r\n", big.clone())).await;
+    let (p, _) = prefetcher(MmPrefetchConfig {
+        max_image_bytes: 1024,
+        ..cfg()
+    });
+    let err = p
+        .prefetch(&image_request(&[&format!("{}/a.png", host.base)]), "tiny")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("over the 1024-byte limit"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_content_encodings_are_refused() {
+    let host = image_host(|_| Reply::WithHeaders("content-encoding: br\r\n", png(1))).await;
+    let (p, _) = prefetcher(cfg());
+    let err = p
+        .prefetch(&image_request(&[&format!("{}/a.png", host.base)]), "tiny")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported content encoding br"),
+        "{err}"
+    );
+    assert_eq!(host.hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cache_lifetime_follows_cache_control() {
+    let ttl = Duration::from_secs(3600);
+    let lifetime = |pairs: &[(&str, &str)]| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        cache_lifetime(&headers, ttl)
+    };
+    assert_eq!(lifetime(&[]), Some(ttl));
+    for refused in [
+        "no-store",
+        "no-cache",
+        "private",
+        "Private, max-age=60",
+        "max-age=0",
+        "public, no-cache=\"set-cookie\"",
+    ] {
+        assert_eq!(lifetime(&[("cache-control", refused)]), None, "{refused}");
+    }
+    assert_eq!(lifetime(&[("pragma", "no-cache")]), None);
+    assert_eq!(
+        lifetime(&[("cache-control", "public, max-age=60")]),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        lifetime(&[("cache-control", "max-age=60, s-maxage=30")]),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        lifetime(&[("cache-control", "max-age=60"), ("age", "50")]),
+        Some(Duration::from_secs(10))
+    );
+    assert_eq!(
+        lifetime(&[("cache-control", "max-age=60"), ("age", "90")]),
+        None
+    );
+    assert_eq!(lifetime(&[("cache-control", "max-age=86400")]), Some(ttl));
+    assert_eq!(lifetime(&[("cache-control", "public")]), Some(ttl));
+}
+
+#[tokio::test]
+async fn no_store_images_are_downloaded_every_time() {
+    let host =
+        image_host(|n| Reply::WithHeaders("cache-control: no-store\r\n", png(n as u8))).await;
+    let (p, metrics) = prefetcher(cfg());
+    let url = format!("{}/latest.png", host.base);
+    for turn in 0..2u8 {
+        let mut req = image_request(&[&url]);
+        p.prefetch(&req, "tiny")
+            .await
+            .unwrap()
+            .unwrap()
+            .apply(&mut req);
+        assert_eq!(req, image_request(&[&png_data_url(&png(turn))]));
+    }
+    assert_eq!(host.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(metric(&metrics, "cache_hit"), 0);
+}
+
+#[tokio::test]
+async fn a_redirect_target_takes_its_own_host_slot() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://{}", listener.local_addr().unwrap());
+    let gate = Arc::clone(&release);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await;
+        gate.notified().await;
+        let body = png(2);
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\n\
+connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(&body);
+        let _ = sock.write_all(&out).await;
+    });
+    let location = format!("{target}/a.png");
+    let redirector = image_host(move |_| Reply::Redirect(location.clone())).await;
+    let (p, _) = prefetcher(MmPrefetchConfig {
+        global_concurrency: 4,
+        ..cfg()
+    });
+    let p = Arc::new(p);
+    let url = format!("{}/r", redirector.base.replace("127.0.0.1", "localhost"));
+    let task = tokio::spawn({
+        let p = Arc::clone(&p);
+        let url = url.clone();
+        async move { p.prefetch(&image_request(&[&url]), "tiny").await }
+    });
+    let started = Instant::now();
+    let slot_free = |host: &str| {
+        p.host_slots
+            .hosts
+            .lock()
+            .by_host
+            .get(host)
+            .map(|s| s.available_permits() > 0)
+    };
+    while slot_free("127.0.0.1") != Some(false) {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the redirect target took no host slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_ne!(slot_free("localhost"), Some(false));
+    release.notify_one();
+    let mut req = image_request(&[&url]);
+    task.await.unwrap().unwrap().unwrap().apply(&mut req);
+    assert_eq!(req, image_request(&[&png_data_url(&png(2))]));
+}
+
+#[tokio::test]
+async fn images_are_cached_apart_by_policy() {
+    let host = image_host(|_| Reply::Ok("image/png", png(1))).await;
+    let metrics = MetricsRegistry::new();
+    let p = MmPrefetcher::new(cfg(), Arc::clone(&metrics)).unwrap();
+    let url = format!("{}/a.png", host.base);
+    let open = url_policy(&[], true);
+    let listed = url_policy(&["127.0.0.1"], true);
+    for policy in [&open, &listed, &open] {
+        p.prefetch(&image_request(&[&url]), "tiny", policy)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(host.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(metric(&metrics, "cache_hit"), 1);
+}
+
+#[test]
+fn only_a_policy_every_worker_reports_is_used() {
+    let worker = |policy: Option<MediaUrlPolicy>| {
+        let profile = crate::workers::EngineProfile {
+            media_url_policy: policy,
+            ..crate::workers::WireProtocol::default().into()
+        };
+        Arc::new(Worker::with_cb_config(
+            crate::discovery::WorkerSpec::default(),
+            None,
+            profile,
+        ))
+    };
+    let open = url_policy(&[], false);
+    let listed = url_policy(&["images.example.com"], false);
+    assert_eq!(shared_media_url_policy(&[]), None);
+    assert_eq!(shared_media_url_policy(&[worker(None)]), None);
+    assert_eq!(
+        shared_media_url_policy(&[worker(Some(open.clone())), worker(None)]),
+        None
+    );
+    assert_eq!(
+        shared_media_url_policy(&[worker(Some(open.clone())), worker(Some(listed.clone()))]),
+        None
+    );
+    assert_eq!(
+        shared_media_url_policy(&[worker(Some(listed.clone())), worker(Some(listed.clone()))]),
+        Some(listed)
+    );
 }
