@@ -134,7 +134,7 @@ struct Wanted<'r> {
 struct Downloaded {
     bytes: Vec<u8>,
     content_type: Option<String>,
-    cache_for: Option<Duration>,
+    cache_until: Option<Instant>,
 }
 
 impl MmPrefetcher {
@@ -286,9 +286,15 @@ impl MmPrefetcher {
             let data_url: Arc<str> = media_data_url(image.shown, &fetched).into();
             {
                 let mut cache = self.cache.lock();
-                if let Some(cache_for) = fetched.cache_for {
+                if let Some(cache_until) = fetched.cache_until {
+                    let now = Instant::now();
                     let entry = (Arc::clone(&data_url), raw_len);
-                    cache.insert(&image.key, entry, Instant::now(), cache_for);
+                    cache.insert(
+                        &image.key,
+                        entry,
+                        now,
+                        cache_until.saturating_duration_since(now),
+                    );
                 }
                 self.publish_cache(&cache);
             }
@@ -434,18 +440,27 @@ impl MmPrefetcher {
     ) -> Result<Downloaded, Failure> {
         let ttl = Duration::from_secs(self.cfg.cache_ttl_secs);
         let mut url = url.clone();
-        let mut deadline = None;
-        let mut chain_cache_for = Some(ttl);
+        let mut deadline: Option<Instant> = None;
+        let mut chain_cache_until = Some(Instant::now() + ttl);
         for _ in 0..=MAX_REDIRECTS {
             let host = clients
                 .policy
                 .permitted_host(&url)
                 .ok_or(Failure::Blocked)?;
-            let _host_slot = self.host_slots.acquire(&host).await;
-            let _slot = Arc::clone(&self.download_slots)
-                .acquire_owned()
-                .await
-                .expect("the download semaphore is never closed");
+            let slots = async {
+                let host_slot = self.host_slots.acquire(&host).await;
+                let slot = Arc::clone(&self.download_slots)
+                    .acquire_owned()
+                    .await
+                    .expect("the download semaphore is never closed");
+                (host_slot, slot)
+            };
+            let _slots = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), slots)
+                    .await
+                    .map_err(|_| Failure::Retryable(Cause::shown("timed out")))?,
+                None => slots.await,
+            };
             let deadline = *deadline
                 .get_or_insert_with(|| Instant::now() + Duration::from_secs(self.cfg.timeout_secs));
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -461,14 +476,15 @@ impl MmPrefetcher {
                 .map_err(classify)?;
             match redirect_target(&resp, &url) {
                 Some(Ok(next)) => {
-                    let hop = cache_lifetime(resp.headers(), ttl);
-                    chain_cache_for = shorter(chain_cache_for, hop);
+                    let hop = cache_lifetime(resp.headers(), ttl)
+                        .map(|lifetime| Instant::now() + lifetime);
+                    chain_cache_until = earlier(chain_cache_until, hop);
                     url = next;
                 }
                 Some(Err(cause)) => return Err(Failure::Fatal(cause)),
                 None => {
                     let mut downloaded = self.read_body(resp, clients.max_image_bytes).await?;
-                    downloaded.cache_for = shorter(downloaded.cache_for, chain_cache_for);
+                    downloaded.cache_until = earlier(downloaded.cache_until, chain_cache_until);
                     return Ok(downloaded);
                 }
             }
@@ -501,7 +517,8 @@ impl MmPrefetcher {
         };
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let content_encoding = header(reqwest::header::CONTENT_ENCODING);
-        let cache_for = cache_lifetime(headers, Duration::from_secs(self.cfg.cache_ttl_secs));
+        let cache_until = cache_lifetime(headers, Duration::from_secs(self.cfg.cache_ttl_secs))
+            .map(|lifetime| Instant::now() + lifetime);
         let capacity = resp.content_length().unwrap_or(0).min(max) as usize;
         let mut bytes = Vec::with_capacity(capacity);
         let mut body = resp.bytes_stream();
@@ -520,12 +537,12 @@ impl MmPrefetcher {
         Ok(Downloaded {
             bytes,
             content_type,
-            cache_for,
+            cache_until,
         })
     }
 }
 
-fn shorter(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     Some(a?.min(b?))
 }
 
