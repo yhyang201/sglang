@@ -87,6 +87,7 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -220,6 +221,12 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
+                crate::workers::worker::MediaUrlPolicy {
+                    allowed_domains: parsed.allowed_media_domains.unwrap_or_default(),
+                    allow_private,
+                }
+            }),
         }
     }
 
@@ -451,6 +458,10 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    #[serde(default)]
+    allowed_media_domains: Option<Vec<String>>,
+    #[serde(default)]
+    allow_private_media_hosts: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

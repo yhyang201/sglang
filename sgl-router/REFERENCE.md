@@ -369,7 +369,10 @@ router forwards bodies unchanged. The settings:
   end of the body.
 - `--mm-prefetch-retries` (3): more attempts after connection, timeout and body
   errors and HTTP 5xx, 408 and 429. Each retry uses a new connection. First
-  attempts reuse idle connections (HTTP/2 when the host offers it).
+  attempts reuse idle connections (HTTP/2 when the host offers it). The router
+  asks for an uncompressed response; a gzip or deflate response is decompressed,
+  and the size limit applies to the decompressed bytes. Other content encodings
+  are refused.
 - `--mm-prefetch-max-image-bytes` (20 MiB) and
   `--mm-prefetch-max-request-bytes` (64 MiB): the largest image, and the largest
   total per request. The total counts an image once for each part that names
@@ -379,7 +382,8 @@ router forwards bodies unchanged. The settings:
 - `--mm-prefetch-concurrency` (8): parallel downloads per request.
 - `--mm-prefetch-global-concurrency` (256): downloads in flight across the
   router. One image host can hold at most a quarter of them, so a host that
-  hangs cannot stall the downloads from other hosts.
+  hangs cannot stall the downloads from other hosts. A redirect counts against
+  the host it goes to.
 - `--mm-prefetch-total-timeout-secs` (90): the whole prefetch of one request,
   including waits for a download slot and every retry. Keep it above
   `timeout x (retries + 1)`, or the last retries never run.
@@ -387,30 +391,42 @@ router forwards bodies unchanged. The settings:
   `--mm-prefetch-cache-ttl-secs` (3600): downloaded images kept for all
   requests. The cache key is the whole URL without its fragment. A signed URL
   that changes on every turn therefore misses the cache and downloads again;
-  the engine still matches the image by its bytes.
+  the engine still matches the image by its bytes. The image host's
+  `Cache-Control` applies: `no-store`, `no-cache`, `private` and
+  `Pragma: no-cache` keep a response out of the cache, and `s-maxage` or
+  `max-age` (less `Age`) shortens its lifetime. A response without these
+  headers is kept for the TTL, so an image that changes under the same URL
+  must send one of them.
 
 The image URLs come from clients, and the router runs inside the cluster
-network, so the router applies the engine's media URL policy, with the same
-flags and the same address table
-(`python/sglang/srt/multimodal/media_networks.json`):
+network, so the router applies the engines' own media URL policy. It reads
+`allowed_media_domains` and `allow_private_media_hosts` from each engine's
+`/server_info`, and prefetches only when every engine of the model reports the
+same values; otherwise it forwards the request unchanged and the engines
+download the images themselves, as before. There is no router flag for the
+policy: `--allowed-media-domains` and `--allow-private-media-hosts` on the
+engines decide it for both. The address table is a copy of
+`python/sglang/srt/multimodal/media_networks.json`, which a router test keeps
+equal.
 
 - By default, an image host must resolve only to public addresses. Loopback,
   private, link-local and other non-public ranges are refused, also for an IPv4
   address inside IPv6. The check applies to an IP literal, to every DNS answer
-  and to every redirect (at most 5).
-- `--allowed-media-domains` (comma-separated exact host names or IP literals)
-  limits downloads to the listed hosts. A listed host may resolve to a private
+  and to every redirect (at most 5), which the router follows itself.
+- With `--allowed-media-domains` (exact host names or IP literals), only the
+  listed hosts are downloaded, and a listed host may resolve to a private
   address.
-- `--allow-private-media-hosts` allows private addresses for all hosts.
+- With `--allow-private-media-hosts`, private addresses are allowed for all
+  hosts.
 
-Set the same values on the router and on the engines. A refused image gets a
-400 (`Could not load media <url without its query>: URL not allowed`), and the
+A refused image gets a 400
+(`Could not load media <url without its query>: URL not allowed`), and the
 message does not say which check refused it. Downloads do not use
 `HTTP(S)_PROXY`, because a proxy resolves the name itself, after the address
 check; the engines also refuse media through a proxy. The router checks chat
 `image_url` parts only. Video and audio parts, `/generate` `image_data` and
 local paths reach the engines unchanged, and the engines apply their own
-policy to them.
+policy to them. Cached images are kept apart by policy.
 
 The rewritten body is larger than the original: base64 adds a third to each
 image.

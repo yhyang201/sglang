@@ -407,8 +407,8 @@ unset fields inherit the CLI flags. See
   [single-token requests](REFERENCE.md#single-token-requests-on-prefill).
 - **Image prefetch**: the router downloads each http(s) chat image once and
   sends it inline to every engine, so prefill and decode see the same image;
-  `--disable-mm-prefetch` turns it off, and `--allowed-media-domains` /
-  `--allow-private-media-hosts` follow the engine flags; see
+  it follows the engines' own media URL policy from `/server_info`, and
+  `--disable-mm-prefetch` turns it off; see
   [image prefetch](REFERENCE.md#image-prefetch).
 - **Request body size**: inference routes answer `413` past 32 MiB;
   `SGLANG_ROUTER_MAX_BODY_BYTES=<bytes>` raises the cap for large multimodal

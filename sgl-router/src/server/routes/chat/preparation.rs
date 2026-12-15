@@ -12,7 +12,7 @@ pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
-use crate::server::mm_prefetch::may_carry_http_image;
+use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
@@ -747,6 +747,10 @@ impl PreparedRequest {
         if self.path != CHAT_PATH || self.body.is_empty() {
             return Ok(());
         }
+        let workers = ctx.registry.workers_for(&self.model);
+        let Some(policy) = shared_media_url_policy(&workers) else {
+            return Ok(());
+        };
         let value = match self.parsed_body.take() {
             Some(value) => value,
             None if !may_carry_http_image(&self.body) => return Ok(()),
@@ -757,7 +761,7 @@ impl PreparedRequest {
                     )
                 })?,
         };
-        let Some(media) = prefetcher.prefetch(&value, &self.model.0).await? else {
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
             self.parsed_body = Some(value);
             return Ok(());
         };

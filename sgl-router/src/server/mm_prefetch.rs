@@ -7,11 +7,13 @@ use crate::server::metrics::{
     MetricsRegistry, MmPrefetchAttempt, MmPrefetchAttemptResult, MmPrefetchCacheStats,
     MmPrefetchOutcome,
 };
+use crate::workers::{MediaUrlPolicy, Worker};
 use base64::Engine as _;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -42,9 +44,7 @@ fn retry_backoff_total(retries: u32) -> Duration {
 
 pub struct MmPrefetcher {
     cfg: MmPrefetchConfig,
-    policy: Arc<MediaPolicy>,
-    pooled: reqwest::Client,
-    fresh: reqwest::Client,
+    clients: Mutex<HashMap<MediaUrlPolicy, Arc<PolicyClients>>>,
     download_slots: Arc<Semaphore>,
     host_slots: HostSlots,
     cache: Mutex<MediaCache>,
@@ -57,6 +57,20 @@ impl std::fmt::Debug for MmPrefetcher {
             .field("cfg", &self.cfg)
             .finish_non_exhaustive()
     }
+}
+
+struct PolicyClients {
+    policy: Arc<MediaPolicy>,
+    pooled: reqwest::Client,
+    fresh: reqwest::Client,
+}
+
+pub fn shared_media_url_policy(workers: &[Arc<Worker>]) -> Option<MediaUrlPolicy> {
+    let (first, rest) = workers.split_first()?;
+    let policy = first.media_url_policy()?;
+    rest.iter()
+        .all(|worker| worker.media_url_policy() == Some(policy))
+        .then(|| policy.clone())
 }
 
 #[derive(Debug, Default)]
@@ -111,7 +125,6 @@ enum Failure {
 struct Wanted<'r> {
     key: String,
     url: reqwest::Url,
-    host: String,
     shown: &'r str,
     references: u64,
 }
@@ -119,14 +132,11 @@ struct Wanted<'r> {
 struct Downloaded {
     bytes: Vec<u8>,
     content_type: Option<String>,
+    cache_for: Option<Duration>,
 }
 
 impl MmPrefetcher {
     pub fn new(cfg: MmPrefetchConfig, metrics: Arc<MetricsRegistry>) -> anyhow::Result<Self> {
-        let policy = Arc::new(MediaPolicy::new(
-            &cfg.allowed_media_domains,
-            cfg.allow_private_media_hosts,
-        )?);
         let ladder = Duration::from_secs(cfg.timeout_secs)
             .saturating_mul(cfg.retries.saturating_add(1))
             .saturating_add(retry_backoff_total(cfg.retries));
@@ -139,19 +149,46 @@ impl MmPrefetcher {
             );
         }
         let global = cfg.global_concurrency.max(1);
+        build_client(&cfg, false, &Arc::new(MediaPolicy::default()), &metrics)?;
         Ok(Self {
-            pooled: build_client(&cfg, true, &policy, &metrics)?,
-            fresh: build_client(&cfg, false, &policy, &metrics)?,
+            clients: Mutex::default(),
             cache: Mutex::new(MediaCache::new(
                 cfg.cache_bytes,
                 Duration::from_secs(cfg.cache_ttl_secs),
             )),
             download_slots: Arc::new(Semaphore::new(global)),
             host_slots: HostSlots::new((global / HOST_SHARE_OF_GLOBAL_SLOTS).max(1)),
-            policy,
             cfg,
             metrics,
         })
+    }
+
+    fn clients_for(&self, policy: &MediaUrlPolicy) -> Option<Arc<PolicyClients>> {
+        if let Some(clients) = self.clients.lock().get(policy) {
+            return Some(Arc::clone(clients));
+        }
+        let built = MediaPolicy::new(&policy.allowed_domains, policy.allow_private).and_then(
+            |media_policy| {
+                let media_policy = Arc::new(media_policy);
+                Ok(PolicyClients {
+                    pooled: build_client(&self.cfg, true, &media_policy, &self.metrics)?,
+                    fresh: build_client(&self.cfg, false, &media_policy, &self.metrics)?,
+                    policy: media_policy,
+                })
+            },
+        );
+        match built {
+            Ok(clients) => Some(Arc::clone(
+                self.clients
+                    .lock()
+                    .entry(policy.clone())
+                    .or_insert_with(|| Arc::new(clients)),
+            )),
+            Err(error) => {
+                tracing::warn!(?policy, %error, "engine media URL policy unusable; not prefetching");
+                None
+            }
+        }
     }
 
     fn publish_cache(&self, cache: &MediaCache) {
@@ -162,14 +199,18 @@ impl MmPrefetcher {
         &self,
         request: &Value,
         model: &str,
+        policy: &MediaUrlPolicy,
     ) -> Result<Option<PrefetchedMedia>, ApiError> {
         let urls = http_image_urls(request);
         if urls.is_empty() {
             return Ok(None);
         }
+        let Some(clients) = self.clients_for(policy) else {
+            return Ok(None);
+        };
         let started = Instant::now();
         let budget = Duration::from_secs(self.cfg.total_timeout_secs);
-        let result = match tokio::time::timeout(budget, self.prefetch_urls(&urls)).await {
+        let result = match tokio::time::timeout(budget, self.prefetch_urls(&clients, &urls)).await {
             Ok(result) => result,
             Err(_) => Err(self.fail_request(format!(
                 "the request's images did not load within {} s",
@@ -181,8 +222,12 @@ impl MmPrefetcher {
         result
     }
 
-    async fn prefetch_urls(&self, urls: &[&str]) -> Result<Option<PrefetchedMedia>, ApiError> {
-        let (wanted, by_raw) = self.plan(urls)?;
+    async fn prefetch_urls(
+        &self,
+        clients: &PolicyClients,
+        urls: &[&str],
+    ) -> Result<Option<PrefetchedMedia>, ApiError> {
+        let (wanted, by_raw) = self.plan(&clients.policy, urls)?;
         let mut resolved: Vec<Option<Arc<str>>> = vec![None; wanted.len()];
         let mut total_bytes: u64 = 0;
         let mut to_fetch: Vec<usize> = Vec::new();
@@ -209,12 +254,12 @@ impl MmPrefetcher {
         }
         self.check_request_bytes(total_bytes)?;
 
-        let jobs: Vec<(usize, String, String)> = to_fetch
+        let jobs: Vec<(usize, reqwest::Url)> = to_fetch
             .iter()
-            .map(|&i| (i, wanted[i].url.as_str().to_owned(), wanted[i].host.clone()))
+            .map(|&i| (i, wanted[i].url.clone()))
             .collect();
         let mut downloads = futures::stream::iter(jobs)
-            .map(|(i, url, host)| async move { (i, self.fetch_with_retries(&url, &host).await) })
+            .map(|(i, url)| async move { (i, self.fetch_with_retries(clients, &url).await) })
             .buffer_unordered(self.cfg.concurrency.max(1));
         while let Some((i, outcome)) = downloads.next().await {
             let image = &wanted[i];
@@ -232,7 +277,10 @@ impl MmPrefetcher {
             let data_url: Arc<str> = media_data_url(image.shown, &fetched).into();
             {
                 let mut cache = self.cache.lock();
-                cache.insert(&image.key, Arc::clone(&data_url), raw_len, Instant::now());
+                if let Some(cache_for) = fetched.cache_for {
+                    let entry = (Arc::clone(&data_url), raw_len);
+                    cache.insert(&image.key, entry, Instant::now(), cache_for);
+                }
                 self.publish_cache(&cache);
             }
             self.metrics.record_mm_prefetch(MmPrefetchOutcome::Ok);
@@ -252,6 +300,7 @@ impl MmPrefetcher {
     #[allow(clippy::type_complexity)]
     fn plan<'r>(
         &self,
+        policy: &MediaPolicy,
         urls: &[&'r str],
     ) -> Result<(Vec<Wanted<'r>>, HashMap<&'r str, usize>), ApiError> {
         let mut wanted: Vec<Wanted<'r>> = Vec::new();
@@ -261,18 +310,17 @@ impl MmPrefetcher {
             let i = match by_raw.get(raw) {
                 Some(&i) => i,
                 None => {
-                    let Some((url, host)) = reqwest::Url::parse(raw)
+                    let Some(url) = reqwest::Url::parse(raw)
                         .ok()
-                        .and_then(|url| self.policy.permitted_host(&url).map(|host| (url, host)))
+                        .filter(|url| policy.permitted_host(url).is_some())
                     else {
                         return Err(self.blocked(raw));
                     };
-                    let key = cache_key(&url);
+                    let key = format!("{}\n{}", policy.fingerprint(), cache_key(&url));
                     let i = *by_key.entry(key.clone()).or_insert_with(|| {
                         wanted.push(Wanted {
                             key,
                             url,
-                            host,
                             shown: raw,
                             references: 0,
                         });
@@ -317,23 +365,22 @@ impl MmPrefetcher {
         ApiError::MediaLoadFailed(format!("Could not load media: {message}"))
     }
 
-    async fn fetch_with_retries(&self, url: &str, host: &str) -> Result<Downloaded, Failure> {
+    async fn fetch_with_retries(
+        &self,
+        clients: &PolicyClients,
+        url: &reqwest::Url,
+    ) -> Result<Downloaded, Failure> {
         let attempts = self.cfg.retries.saturating_add(1);
         let mut last = Cause::new("", "");
         for attempt in 0..attempts {
             let (client, label) = if attempt == 0 {
-                (&self.pooled, MmPrefetchAttempt::First)
+                (&clients.pooled, MmPrefetchAttempt::First)
             } else {
-                (&self.fresh, MmPrefetchAttempt::Retry)
+                (&clients.fresh, MmPrefetchAttempt::Retry)
             };
             let outcome = {
-                let _host_slot = self.host_slots.acquire(host).await;
-                let _slot = Arc::clone(&self.download_slots)
-                    .acquire_owned()
-                    .await
-                    .expect("the download semaphore is never closed");
                 let started = Instant::now();
-                let outcome = self.fetch_once(client, url).await;
+                let outcome = self.fetch_once(&clients.policy, client, url).await;
                 let result = match &outcome {
                     Ok(_) => MmPrefetchAttemptResult::Ok,
                     Err(Failure::Retryable(_)) => MmPrefetchAttemptResult::Retryable,
@@ -351,7 +398,7 @@ impl MmPrefetcher {
                 Err(failure @ (Failure::Blocked | Failure::Fatal(_))) => return Err(failure),
                 Err(Failure::Retryable(cause)) => {
                     tracing::debug!(
-                        url = %strip_url_query(url),
+                        url = %strip_url_query(url.as_str()),
                         attempt = attempt + 1,
                         attempts,
                         cause = %cause.detail,
@@ -370,9 +417,37 @@ impl MmPrefetcher {
         )))
     }
 
-    async fn fetch_once(&self, client: &reqwest::Client, url: &str) -> Result<Downloaded, Failure> {
+    async fn fetch_once(
+        &self,
+        policy: &MediaPolicy,
+        client: &reqwest::Client,
+        url: &reqwest::Url,
+    ) -> Result<Downloaded, Failure> {
+        let mut url = url.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            let host = policy.permitted_host(&url).ok_or(Failure::Blocked)?;
+            let _host_slot = self.host_slots.acquire(&host).await;
+            let _slot = Arc::clone(&self.download_slots)
+                .acquire_owned()
+                .await
+                .expect("the download semaphore is never closed");
+            let resp = client
+                .get(url.clone())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await
+                .map_err(classify)?;
+            match redirect_target(&resp, &url) {
+                Some(Ok(next)) => url = next,
+                Some(Err(cause)) => return Err(Failure::Fatal(cause)),
+                None => return self.read_body(resp).await,
+            }
+        }
+        Err(Failure::Fatal(Cause::shown("too many redirects")))
+    }
+
+    async fn read_body(&self, resp: reqwest::Response) -> Result<Downloaded, Failure> {
         let max = self.cfg.max_image_bytes;
-        let resp = client.get(url).send().await.map_err(classify)?;
         let status = resp.status();
         if !status.is_success() {
             let cause = Cause::shown(format!("HTTP {status}"));
@@ -388,11 +463,16 @@ impl MmPrefetcher {
         if let Some(len) = resp.content_length().filter(|&len| len > max) {
             return Err(Failure::Fatal(Cause::shown(too_large(len, max))));
         }
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let headers = resp.headers();
+        let header = |name| {
+            headers
+                .get(name)
+                .and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let content_type = header(reqwest::header::CONTENT_TYPE);
+        let content_encoding = header(reqwest::header::CONTENT_ENCODING);
+        let cache_for = cache_lifetime(headers, Duration::from_secs(self.cfg.cache_ttl_secs));
         let capacity = resp.content_length().unwrap_or(0).min(max) as usize;
         let mut bytes = Vec::with_capacity(capacity);
         let mut body = resp.bytes_stream();
@@ -404,11 +484,106 @@ impl MmPrefetcher {
             }
             bytes.extend_from_slice(&chunk);
         }
+        let bytes = match content_encoding {
+            Some(encoding) => crate::off_worker::run(|| decode_content(&encoding, bytes, max))?,
+            None => bytes,
+        };
         Ok(Downloaded {
             bytes,
             content_type,
+            cache_for,
         })
     }
+}
+
+fn redirect_target(
+    resp: &reqwest::Response,
+    url: &reqwest::Url,
+) -> Option<Result<reqwest::Url, Cause>> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = resp.headers().get(reqwest::header::LOCATION)?;
+    Some(
+        location
+            .to_str()
+            .ok()
+            .and_then(|location| url.join(location).ok())
+            .ok_or_else(|| Cause::shown("invalid redirect")),
+    )
+}
+
+fn decode_content(encoding: &str, bytes: Vec<u8>, max: u64) -> Result<Vec<u8>, Failure> {
+    let mut bytes = bytes;
+    for coding in encoding.rsplit(',').map(|c| c.trim().to_ascii_lowercase()) {
+        bytes = match coding.as_str() {
+            "" | "identity" => bytes,
+            "gzip" | "x-gzip" => inflate(flate2::read::MultiGzDecoder::new(&bytes[..]), max)?,
+            "deflate" => inflate(flate2::read::ZlibDecoder::new(&bytes[..]), max)
+                .or_else(|_| inflate(flate2::read::DeflateDecoder::new(&bytes[..]), max))?,
+            other => {
+                return Err(Failure::Fatal(Cause::shown(format!(
+                    "unsupported content encoding {other}"
+                ))))
+            }
+        };
+    }
+    Ok(bytes)
+}
+
+fn inflate(reader: impl Read, max: u64) -> Result<Vec<u8>, Failure> {
+    let mut out = Vec::new();
+    reader
+        .take(max.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| Failure::Fatal(Cause::new("invalid compressed response", e.to_string())))?;
+    let len = out.len() as u64;
+    if len > max {
+        return Err(Failure::Fatal(Cause::shown(too_large(len, max))));
+    }
+    Ok(out)
+}
+
+fn cache_lifetime(headers: &reqwest::header::HeaderMap, ttl: Duration) -> Option<Duration> {
+    let directives: Vec<String> = headers
+        .get_all(reqwest::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if directives.is_empty() {
+        let pragma_no_cache = headers
+            .get_all(reqwest::header::PRAGMA)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.to_ascii_lowercase().contains("no-cache"));
+        return (!pragma_no_cache).then_some(ttl);
+    }
+    let seconds = |name: &str| {
+        directives.iter().find_map(|d| {
+            let (key, value) = d.split_once('=')?;
+            (key.trim() == name).then(|| value.trim().trim_matches('"').parse::<u64>().ok())?
+        })
+    };
+    let refused = directives.iter().any(|d| {
+        let name = d.split('=').next().unwrap_or("").trim();
+        matches!(name, "no-store" | "no-cache" | "private")
+    });
+    if refused {
+        return None;
+    }
+    let Some(max_age) = seconds("s-maxage").or_else(|| seconds("max-age")) else {
+        return Some(ttl);
+    };
+    let age = headers
+        .get(reqwest::header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let fresh = Duration::from_secs(max_age.saturating_sub(age)).min(ttl);
+    (!fresh.is_zero()).then_some(fresh)
 }
 
 fn cache_key(url: &reqwest::Url) -> String {
@@ -463,7 +638,7 @@ impl HostSlots {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct MediaPolicy {
     domains: HashSet<String>,
     allow_private: bool,
@@ -479,6 +654,12 @@ impl MediaPolicy {
             domains,
             allow_private,
         })
+    }
+
+    fn fingerprint(&self) -> String {
+        let mut domains: Vec<&str> = self.domains.iter().map(String::as_str).collect();
+        domains.sort_unstable();
+        format!("{}|{}", self.allow_private, domains.join(","))
     }
 
     fn exempt(&self, host: &str) -> bool {
@@ -529,7 +710,7 @@ fn url_host(url: &reqwest::Url) -> Option<String> {
     })
 }
 
-pub fn normalize_media_domain(domain: &str) -> Result<String, String> {
+fn normalize_media_domain(domain: &str) -> Result<String, String> {
     let domain = domain.trim().trim_end_matches('.');
     if domain.is_empty() {
         return Err("allowed media domains cannot be empty".into());
@@ -587,19 +768,59 @@ impl reqwest::dns::Resolve for PolicyResolver {
     }
 }
 
-#[derive(serde::Deserialize)]
 struct MediaNetworks {
     exceptions: Vec<ipnet::IpNet>,
     excluded: Vec<ipnet::IpNet>,
     unicast: Vec<ipnet::IpNet>,
 }
 
+const MEDIA_NETWORK_EXCEPTIONS: &[&str] = &[
+    "192.0.0.9/32",
+    "192.0.0.10/32",
+    "2001:1::1/128",
+    "2001:1::2/128",
+    "2001:3::/32",
+    "2001:4:112::/48",
+    "2001:20::/28",
+    "2001:30::/28",
+];
+
+const MEDIA_NETWORK_EXCLUDED: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "2001::/23",
+    "2001:db8::/32",
+    "2002::/16",
+    "3fff::/20",
+];
+
+const MEDIA_NETWORK_UNICAST: &[&str] = &["0.0.0.0/0", "2000::/3"];
+
 fn is_public(ip: IpAddr) -> bool {
     static NETWORKS: std::sync::LazyLock<MediaNetworks> = std::sync::LazyLock::new(|| {
-        serde_json::from_str(include_str!(
-            "../../../python/sglang/srt/multimodal/media_networks.json"
-        ))
-        .expect("valid bundled media address policy")
+        let parse = |nets: &[&str]| {
+            nets.iter()
+                .map(|net| net.parse().expect("valid media network"))
+                .collect()
+        };
+        MediaNetworks {
+            exceptions: parse(MEDIA_NETWORK_EXCEPTIONS),
+            excluded: parse(MEDIA_NETWORK_EXCLUDED),
+            unicast: parse(MEDIA_NETWORK_UNICAST),
+        }
     });
     let ip = ip.to_canonical();
     let matches = |nets: &[ipnet::IpNet]| nets.iter().any(|net| net.contains(&ip));
@@ -612,7 +833,6 @@ fn build_client(
     policy: &Arc<MediaPolicy>,
     metrics: &Arc<MetricsRegistry>,
 ) -> reqwest::Result<reqwest::Client> {
-    let redirect_policy = Arc::clone(policy);
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs))
         .tcp_nodelay(true)
@@ -621,15 +841,7 @@ fn build_client(
         .dns_resolver(Arc::new(PolicyResolver {
             policy: Arc::clone(policy),
         }))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                attempt.error("too many redirects")
-            } else if redirect_policy.permitted_host(attempt.url()).is_some() {
-                attempt.follow()
-            } else {
-                attempt.error(BlockedTarget)
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .connector_layer(DialCounterLayer {
             metrics: Arc::clone(metrics),
             client: if pooled { POOLED } else { FRESH },
@@ -710,9 +922,6 @@ fn classify(e: reqwest::Error) -> Failure {
     }
     if blocked {
         return Failure::Blocked;
-    }
-    if e.is_redirect() {
-        return Failure::Fatal(Cause::new("redirect not followed", detail));
     }
     let class = if e.is_timeout() {
         "timed out"
@@ -886,7 +1095,7 @@ struct MediaCache {
 struct CacheEntry {
     data_url: Arc<str>,
     raw_len: u64,
-    inserted: Instant,
+    expires: Instant,
     tick: u64,
 }
 
@@ -920,7 +1129,7 @@ impl MediaCache {
     }
 
     fn expired(&self, entry: &CacheEntry, now: Instant) -> bool {
-        now.saturating_duration_since(entry.inserted) >= self.ttl
+        now >= entry.expires
     }
 
     fn enabled(&self) -> bool {
@@ -943,8 +1152,15 @@ impl MediaCache {
         Some((Arc::clone(&entry.data_url), entry.raw_len))
     }
 
-    fn insert(&mut self, key: &str, data_url: Arc<str>, raw_len: u64, now: Instant) {
-        if !self.enabled() {
+    fn insert(
+        &mut self,
+        key: &str,
+        (data_url, raw_len): (Arc<str>, u64),
+        now: Instant,
+        lifetime: Duration,
+    ) {
+        let lifetime = lifetime.min(self.ttl);
+        if !self.enabled() || lifetime.is_zero() {
             return;
         }
         self.remove(key);
@@ -952,7 +1168,7 @@ impl MediaCache {
         let entry = CacheEntry {
             data_url,
             raw_len,
-            inserted: now,
+            expires: now + lifetime,
             tick: self.tick,
         };
         let cost = entry.cost(key);
