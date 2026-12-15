@@ -45,8 +45,10 @@ import logging
 import operator
 import sys
 from array import array
+from collections.abc import Iterable
 from functools import lru_cache
 from http import HTTPStatus
+from itertools import chain
 from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
 
 import msgspec
@@ -370,7 +372,10 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
 
 @capacity_decision
 def retract_decode(
-    *, batch: ScheduleBatch, request_retirer: RequestRetirer
+    *,
+    batch: ScheduleBatch,
+    request_retirer: RequestRetirer,
+    waiting_queue: Iterable[Req] = (),
 ) -> Tuple[List[Req], float, List[Req]]:
     """Retract the decoding requests when there is not enough memory."""
     sorted_indices = decode_retraction_order(batch.reqs)
@@ -396,9 +401,20 @@ def retract_decode(
         else:
             reqs_to_abort.append(req)
 
-    if len(sorted_indices) <= 1 and not batch.check_decode_mem(
+    needs_abort = len(sorted_indices) <= 1 and not batch.check_decode_mem(
         selected_indices=sorted_indices
-    ):
+    )
+    # A parked image prefix must not force the last decoder to abort.
+    # Include victims retracted in this pass, before they reach the queue.
+    if needs_abort and envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get():
+        for parked in chain(retracted_reqs, waiting_queue):
+            if parked.mm_prefix_hold is not None:
+                parked.release_mm_prefix_hold(batch.tree_cache)
+                if batch.check_decode_mem(selected_indices=sorted_indices):
+                    needs_abort = False
+                    break
+
+    if needs_abort:
         # Even the last remaining request cannot fit in memory.
         # Instead of crashing the scheduler, gracefully abort it.
         last_idx = sorted_indices.pop()

@@ -156,6 +156,8 @@ class TestPrefillAdder(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
         req.prefix_len = 0
+        req.mm_required_prefix_len = 0
+        req.mm_prefix_hold = None
         req.bidir_prefix_len = -1
         # A spec=Req mock gets a per-instance class; derive extend_len like Req.
         type(req).extend_len = Req.extend_len

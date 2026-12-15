@@ -318,6 +318,10 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    # Only requests that dropped image features need these on the instance.
+    # Their next prefill must reuse this many tokens of the held checkpoint.
+    mm_required_prefix_len: int = 0
+    mm_prefix_hold: Optional[TreeLock] = None
 
     def __init__(
         self,
@@ -1073,6 +1077,11 @@ class Req(ReqDllmMixin):
                 positions.max() + 1 - positions.shape[1]
             ).reshape(1, 1)
 
+    def release_mm_prefix_hold(self, tree_cache: BasePrefixCache) -> None:
+        if self.mm_prefix_hold is not None:
+            tree_cache.unlock(self.mm_prefix_hold)
+            self.mm_prefix_hold = None
+
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
         if self.session is None:
@@ -1219,10 +1228,11 @@ class Req(ReqDllmMixin):
                 extend_mrope_positions_for_retracted_request,
             )
 
+            # Repeated admission attempts may already cover these outputs.
+            positions = self.multimodal_inputs.mrope_positions
+            missing = min(len(self.output_ids), input_len - positions.shape[1])
             self.multimodal_inputs.mrope_positions = (
-                extend_mrope_positions_for_retracted_request(
-                    self.multimodal_inputs.mrope_positions, len(self.output_ids)
-                )
+                extend_mrope_positions_for_retracted_request(positions, missing)
             )
 
     def pp_linker_owed_verdict_end(self) -> int:

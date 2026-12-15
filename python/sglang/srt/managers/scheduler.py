@@ -5524,18 +5524,19 @@ class Scheduler(
         ):
             # No KV for the next chunk of a bootstrapped request: refused as well.
             self.prefill_admission_no_token = True
-        # Requests no memory will ever come back for; aborted after the loop.
-        unschedulable: List[Req] = []
+        # Abort only after iterating the admission candidates.
+        unschedulable: List[Tuple[Req, AddReqResult]] = []
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
-        candidates = (
+        candidates = iter(
             self.schedule_planner.admission_candidates(self.waiting_queue)
             if bounded_active
             else self.waiting_queue
         )
+        last_mm_owner = None
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
-        for req in candidates:
+        while (req := next(candidates, None)) is not None:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
             # A spent pass budget admits no one, even before the first
@@ -5646,9 +5647,8 @@ class Scheduler(
                     batch_has_bidir = True
                 if req.input_embeds is not None:
                     batch_has_embeds = True
-
-            if self.enable_lora:
-                running_loras.add(req.lora_id)
+                if self.enable_lora:
+                    running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -5664,21 +5664,58 @@ class Scheduler(
                     self._drop_unadmitted_match(req)
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
-                if res == AddReqResult.UNSCHEDULABLE and not added:
-                    # Nothing holding memory will give it back: waiting would
-                    # keep the request queued forever.
-                    unschedulable.append(req)
-                    continue
+                    if (
+                        res in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE)
+                        and envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get()
+                        and not adder.can_run_list
+                        and not running_bs
+                        and resumed_req is None
+                        and not self.prefill_launched_reqs
+                        and not self.disagg_prefill_transfer_queue
+                    ):
+                        # Drain pending aborts first so we do not revisit
+                        # a rejected lock owner in the same pass.
+                        if unschedulable:
+                            break
+                        # An idle queue head can be blocked by the prompts
+                        # pinned behind it, even outside the current LPM batch.
+                        if last_mm_owner is None:
+                            owners = [
+                                r
+                                for r in self.waiting_queue
+                                if r is not req and r.mm_prefix_hold is not None
+                            ]
+                            if owners:
+                                last_mm_owner = owners[-1]
+                                bounded_active = False
+                                candidates = iter(owners)
+                                continue
+                        elif req is not last_mm_owner:
+                            continue
+                        # No owner fits alongside the other pins. Make one
+                        # prefix evictable if no transfer can free memory.
+                        if (
+                            req.mm_prefix_hold is not None
+                            and not self.tree_cache.transfers_in_flight()
+                        ):
+                            req.release_mm_prefix_hold(self.tree_cache)
+                            break
+                    if res in (AddReqResult.UNSCHEDULABLE, AddReqResult.MM_PREFIX_MISS):
+                        unschedulable.append((req, res))
+                        continue
                 break
 
-        for req in unschedulable:
+        for req, reason in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.
                 self.release_prefill_sender(req, abort_sender=True)
             self._abort_unavailable(
                 req,
                 message=(
-                    "The request cannot be scheduled: it fits the KV memory "
+                    "The cached prefix for released image features is no longer "
+                    "available. Please retry the request."
+                    if reason == AddReqResult.MM_PREFIX_MISS
+                    else "The request cannot be scheduled: it fits the KV memory "
                     "pool only once memory held elsewhere is freed, and "
                     "nothing that holds memory will free it."
                 ),
@@ -6011,7 +6048,9 @@ class Scheduler(
                 else None
             )
             retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
-                batch=batch, request_retirer=self.request_retirer
+                batch=batch,
+                request_retirer=self.request_retirer,
+                waiting_queue=self.waiting_queue,
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
@@ -7215,6 +7254,10 @@ class Scheduler(
                         "window waited for the previous one.",
                     },
                 )
+            # Paused, retracted requests may still hold nodes of the tree being reset.
+            if envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get():
+                for req in self.waiting_queue:
+                    req.release_mm_prefix_hold(self.tree_cache)
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()

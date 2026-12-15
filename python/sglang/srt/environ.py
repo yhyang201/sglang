@@ -2125,6 +2125,9 @@ class Envs:
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
+    # Drop image features covered by a reusable KV checkpoint. If a retracted
+    # request loses that prefix, it receives a retryable 503.
+    SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION = EnvBool(False)
 
     # ===================================================================
     # Unlimited-OCR v2

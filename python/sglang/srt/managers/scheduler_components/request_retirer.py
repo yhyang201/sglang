@@ -148,6 +148,15 @@ class RequestRetirer:
             )
         else:
             resumable = req.resumable_by_rebootstrap
+        if (
+            envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get()
+            and resumable
+            and req.to_finish is None
+            and req.mm_required_prefix_len
+        ):
+            # Transfer the original lock before release_kv_cache unlocks it.
+            # Re-locking after release can lose the node or its auxiliary state.
+            req.mm_prefix_hold, req.lock = req.lock, None
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
@@ -200,6 +209,8 @@ class RequestRetirer:
         # Counted before the media goes: the output sent after still reports it.
         req.get_mm_token_counts()
         req.release_mm_inputs_on_abort()
+        if envs.SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION.get():
+            req.release_mm_prefix_hold(self.tree_cache)
         if req.session is not None:
             if req.session.streaming:
                 req.session.abort_req()

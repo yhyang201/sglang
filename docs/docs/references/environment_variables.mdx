@@ -160,6 +160,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`false`</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_ENABLE_MM_RELEASE_AT_CONSUMPTION`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Release images once a reusable radix KV checkpoint covers them. Requires CPU feature transport and <code>pp_size=1</code>. Sessions, priority scheduling, asynchronous LoRA loading and replay modes retain images. Hybrid models need a published checkpoint. SWA and Mamba retain images when logprobs limit prefix reuse. For variable-length requests, the first release is deferred if the maximum sequence exceeds an equal share of KV across occupied request slots. Retracted requests pin the prefix while queued. If a cache flush or memory pressure evicts it, the server returns HTTP 503 or sends a 503 error in an open stream. Discard any partial output and retry the request.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`false`</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`SGLANG_ENABLE_TORCH_COMPILE`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Set from <code>--enable-torch-compile</code> at launch; setting it directly has no effect on SRT servers.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>

@@ -721,6 +721,8 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
     def _request(self, tokens, rid: str = "load-back"):
         match = self._match(tokens)
         req = mock.MagicMock(spec=Req)
+        req.mm_required_prefix_len = 0
+        req.mm_prefix_hold = None
         req.rid = rid
         req.session = None
         req.bidir_prefix_len = -1

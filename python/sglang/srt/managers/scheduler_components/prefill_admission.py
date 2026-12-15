@@ -148,6 +148,8 @@ class AddReqResult(Enum):
     # No memory comes back for a request no chunk of which fits now
     # (`PrefillBudget.unschedulable`): it is aborted, not queued.
     UNSCHEDULABLE = auto()
+    # Recomputing from the available prefix would need a released image.
+    MM_PREFIX_MISS = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1485,6 +1487,10 @@ class PrefillAdder:
     ) -> _PrefillAdmission | AddReqResult:
         """Select a prefill shape without allocating or publishing cached KV."""
         prefix_len = req.prefix_len + host_hit_length
+        # Selection runs again with zero host tokens if load-back falls back
+        # to recomputing the request. Reject before committing either shape.
+        if prefix_len < req.mm_required_prefix_len:
+            return AddReqResult.MM_PREFIX_MISS
         extend_len = len(req.full_untruncated_fill_ids) - prefix_len
         input_tokens = self.ceil_paged_tokens(extend_len)
         # Whether the request fits whole. Against the raw length under
@@ -1618,6 +1624,8 @@ class PrefillAdder:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
+        if req.mm_prefix_hold is not None:
+            req.release_mm_prefix_hold(self.tree_cache)
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
