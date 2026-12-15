@@ -54,8 +54,6 @@ pub struct MmPrefetchConfig {
     pub total_timeout_secs: u64,
     pub cache_bytes: u64,
     pub cache_ttl_secs: u64,
-    pub allowed_media_domains: Vec<String>,
-    pub allow_private_media_hosts: bool,
 }
 
 impl Default for MmPrefetchConfig {
@@ -72,8 +70,6 @@ impl Default for MmPrefetchConfig {
             total_timeout_secs: 90,
             cache_bytes: 8 << 30,
             cache_ttl_secs: 3600,
-            allowed_media_domains: Vec::new(),
-            allow_private_media_hosts: false,
         }
     }
 }

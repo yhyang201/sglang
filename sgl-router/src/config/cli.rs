@@ -205,8 +205,10 @@ pub struct ServerArgs {
     /// Do not prefetch chat images in the router. By default the router
     /// downloads every http(s) `image_url` of a chat request once, rewrites it
     /// to a `data:` URL and sends that body to every engine (prefill and decode
-    /// in PD), so the engines do not download it themselves. An image that
-    /// cannot be loaded answers the request 400 before dispatch.
+    /// in PD), so the engines do not download it themselves. It applies the
+    /// media URL policy that every engine of the model reports, and prefetches
+    /// nothing while they report none or disagree. An image that cannot be
+    /// loaded answers the request 400 before dispatch.
     #[arg(long)]
     pub disable_mm_prefetch: bool,
     /// Seconds for one image download attempt: connect, headers and body.
@@ -245,15 +247,6 @@ pub struct ServerArgs {
     /// Seconds a cached image is served.
     #[arg(long, default_value_t = MmPrefetchConfig::default().cache_ttl_secs)]
     pub mm_prefetch_cache_ttl_secs: u64,
-    /// Restrict prefetched image URLs to these exact host names, as the
-    /// engine's --allowed-media-domains does. Redirects are checked against the
-    /// same list, and a listed host may resolve to a private address.
-    #[arg(long, value_delimiter = ',')]
-    pub allowed_media_domains: Vec<String>,
-    /// Let prefetched image URLs resolve to private, loopback or link-local
-    /// addresses, as the engine's --allow-private-media-hosts does.
-    #[arg(long)]
-    pub allow_private_media_hosts: bool,
 
     /// Maximum in-flight request lifetime in seconds, including streaming responses.
     /// Expiry returns 504 `stale_request_expired` before response headers are sent;
@@ -823,8 +816,6 @@ impl Cli {
                     total_timeout_secs: self.server.mm_prefetch_total_timeout_secs,
                     cache_bytes: self.server.mm_prefetch_cache_bytes,
                     cache_ttl_secs: self.server.mm_prefetch_cache_ttl_secs,
-                    allowed_media_domains: std::mem::take(&mut self.server.allowed_media_domains),
-                    allow_private_media_hosts: self.server.allow_private_media_hosts,
                 },
             },
             router_inflight_load: InflightLoadConfig {

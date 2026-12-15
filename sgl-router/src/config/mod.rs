@@ -153,10 +153,6 @@ fn validate_mm_prefetch(config: &MmPrefetchConfig) -> Result<()> {
     ] {
         ensure!(value > 0, "{flag} must be greater than zero");
     }
-    for domain in &config.allowed_media_domains {
-        crate::server::mm_prefetch::normalize_media_domain(domain)
-            .map_err(|error| anyhow!("--allowed-media-domains: {error}"))?;
-    }
     Ok(())
 }
 
