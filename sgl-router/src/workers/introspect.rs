@@ -928,9 +928,24 @@ mod tests {
             Some(MediaUrlPolicy {
                 allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
                 allow_private,
+                max_file_bytes: None,
+            })
+        };
+        let capped = |mb: u64| {
+            Some(MediaUrlPolicy {
+                max_file_bytes: Some(mb << 20),
+                ..policy(&[], false).unwrap()
             })
         };
         for (body, want) in [
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": false, "media_url_max_file_size_mb": 5}),
+                capped(5),
+            ),
+            (
+                json!({"allowed_media_domains": [], "allow_private_media_hosts": false, "media_url_max_file_size_mb": 0}),
+                policy(&[], false),
+            ),
             (
                 json!({"allowed_media_domains": ["a.example"], "allow_private_media_hosts": false}),
                 policy(&["a.example"], false),
@@ -949,7 +964,18 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body.clone()).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.media_url_policy, want, "{body}");
+            assert!(!info.server_info_missing);
         }
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_server_info_is_marked_missing() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let info = fast_introspector().fetch(&url).await;
+        assert!(info.server_info_missing);
+        assert_eq!(info.media_url_policy, None);
     }
 
     /// An engine that predates the field keeps every request on prefill and decode.

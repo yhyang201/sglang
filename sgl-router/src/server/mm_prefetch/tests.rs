@@ -113,6 +113,7 @@ fn url_policy(domains: &[&str], allow_private: bool) -> MediaUrlPolicy {
     MediaUrlPolicy {
         allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
         allow_private,
+        max_file_bytes: None,
     }
 }
 
@@ -153,8 +154,10 @@ fn prefetcher(cfg: MmPrefetchConfig) -> (TestPrefetcher, Arc<MetricsRegistry>) {
 }
 
 fn cached(key: &str, policy: &MediaUrlPolicy) -> String {
-    let policy = MediaPolicy::new(&policy.allowed_domains, policy.allow_private).unwrap();
-    format!("{}\n{key}", policy.fingerprint())
+    let max = MmPrefetchConfig::default().max_image_bytes;
+    let max = policy.max_file_bytes.map_or(max, |engine| engine.min(max));
+    let media_policy = MediaPolicy::new(&policy.allowed_domains, policy.allow_private).unwrap();
+    format!("{}|{max}\n{key}", media_policy.fingerprint())
 }
 
 fn image_request(urls: &[&str]) -> Value {
